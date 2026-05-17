@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# Replace these with the actual names of your folders!
+packages = [
+    "./cleosdk"
+]
+
+[project]
+name = "cleosdk"
+version = "0.2.0"
+description = "Python SDK for commanding Cleo"
+requires-python = ">=3.13"
+
+dependencies = [
+    "pyzmq",
+    "numpy",
+    "scipy",
+    "opencv-python"
+]

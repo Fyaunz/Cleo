@@ -1,0 +1,27 @@
+[project]
+name = "cleodev"
+version = "0.3.0"
+requires-python = ">=3.13"
+dependencies = [
+    "pyzmq",
+    "dynamixel-sdk",
+    "ruckig",
+    "numpy",
+    "scipy",
+    "opencv-python",
+    # Utilities
+    "pydantic", # Great for validating JSON messages between PC and Pi
+    "matplotlib",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+# Optional: if you add OpenCV or heavy AI tools later, uv handles them gracefully
+[tool.hatch.build.targets.wheel]
+# Replace these with the actual names of your folders!
+packages = [
+    "./cleosdk"
+]
