@@ -2,7 +2,7 @@ import cv2
 import time
 import numpy as np
 import os
-from cleo import RobotHead
+from cleosdk.cleo import RobotHead
 
 def main():
     head = RobotHead(ip="localhost") 

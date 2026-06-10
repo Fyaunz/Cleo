@@ -1,6 +1,6 @@
 # demo_video.py
 import cv2
-from cleo import RobotHead
+from cleosdk.cleo import RobotHead
 
 def main():
     head = RobotHead(ip="localhost")
