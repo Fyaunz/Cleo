@@ -1,9 +1,12 @@
 # demo_video.py
 import cv2
-from cleo import RobotHead
+from cleosdk import RobotHead
 
 def main():
     head = RobotHead(ip="localhost")
+
+    # The daemon keeps the camera off until a client asks for it.
+    head.start_video()
     print("\nPress 'q' in the video window to quit!")
 
     try:

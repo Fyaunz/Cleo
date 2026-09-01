@@ -1,98 +1,239 @@
 # Cleo — A Human-Robot-Interaction Demonstrator
 
-A small SDK and Raspberry Pi daemon for controlling a 3‑DOF differential robot head (pan + two motors for pitch/roll) with low-level hardware support and higher-level trajectory generation (Ruckig). The repository contains an SDK for remote clients, a Pi-side controller/daemon, networking helpers (ZMQ), and demo scripts.
+Cleo is a 3-DOF robotic head — yaw plus a differential pitch/roll linkage — driven by Dynamixel
+XL330 servos. A daemon on a Raspberry Pi owns the hardware; a client SDK on another machine commands
+it over ZMQ and receives telemetry, video and audio in return.
 
-## Key features
-
-- Remote SDK (`cleosdk`) with `RobotHead` client for commanding a Pi-hosted robot.
-- Pi daemon (`pi_controller`) that drives servos, publishes telemetry and video, and listens for commands.
-- Smooth trajectory generation with `ruckig` (OTG) and time-based hardware profiles.
-- Example/demo scripts for common workflows (movement profiles, video streaming, matrix‑based poses).
-
-## Requirements
-
-- Python >= 3.13 (declared in `pyproject.toml`)
-- System packages / device drivers for your servos (e.g. USB serial adapters)
-- Recommended Python packages are declared in `pyproject.toml` (`pyzmq`, `dynamixel-sdk`, `ruckig`, `numpy`, `scipy`, `opencv-python`, `pydantic`, `matplotlib`).
+- **`cleosdk`** — the client: a `RobotHead` object, plus demos for movement, tracking, video,
+  animation playback and speech.
+- **`pi_controller`** — the daemon: servo HAL, Ruckig trajectory generation, animation playback, and
+  the ZMQ sockets that expose them.
+- **Full-duplex audio** through a USB array such as the ReSpeaker: the head's microphone streams to
+  the client, the client's speech (TTS or any 16-bit PCM) plays through the head's speaker, and the
+  array's direction of arrival is available as a query.
 
 ## Repository layout
 
-- `cleosdk/` — SDK and demo clients (`cleo.py`, `demo_move.py`, `demo_track.py`, `demo_video.py`, `demo/`)
-- `pi_controller/` — Raspberry Pi daemon and HAL (`main.py`, `hal/`)
-- `network/` — ZMQ helpers: `command.py`, `telemetry.py`, `video.py`, `router.py`
-- `tools/` — plotting and utility scripts
-- `pyproject.toml` — project metadata and dependencies
+| Path | Contents |
+| --- | --- |
+| `cleosdk/` | The client distribution — `cleo.py` and `demos/` |
+| `pi_controller/` | The daemon: `main.py`, `hal/` (servos, solver, Ruckig, playback), `network/` (ZMQ sockets and routing) |
+| `pi_controller/tests/` | Unit tests, hardware and network mocked |
+| `e2e/` | End-to-end tests: real SDK against real daemon over loopback |
+| `deploy/` | systemd unit, udev rule and `install.sh` for running on the Pi at boot |
+| `tools/` | Blender animation export, Ruckig plotting |
 
-## Installation (development)
+The repository holds two distributions. `cleosdk/` has its own `pyproject.toml` and a thin
+dependency set (`pyzmq`, `numpy`, `scipy`, `opencv-python`) so it can be installed on a client
+machine without the Pi-side servo, trajectory and audio stack. The root `pyproject.toml` is the
+development environment for the whole repo. Both require **Python >= 3.13**.
 
-This project uses `devenv` for reproducible development environments (see `devenv.yaml` / `devenv.nix`). Prefer the `devenv` workflow below; a simple `venv` fallback is provided.
+## Installing the SDK
 
-1. Install `devenv` (recommended).
-
-2. Create and enter the project environment (one of the two options):
-
-- Start an interactive shell with the configured environment:
-
-```bash
-devenv shell
-# now you are in the environment
-```
-
-- Or run a single command inside the environment without spawning a shell:
+To drive the robot from another machine you only need `cleosdk`:
 
 ```bash
-devenv run python -m pip install -e .
+# from a local checkout
+pip install ./cleosdk
+
+# from git, over SSH (the repository is private for now)
+pip install "git+ssh://git@github.com/Fyaunz/Cleo.git#subdirectory=cleosdk"
 ```
 
-3. From within the `devenv` shell, install the project in editable mode so demos can import modules:
+Or build a wheel and copy it to the machine that will drive the robot:
 
 ```bash
-python -m pip install -e .
+cd cleosdk
+uv build            # or: python -m build
+pip install dist/*.whl
 ```
 
-Fallback: if you don't want to use `devenv`, create a regular virtual environment and install the package:
+Once installed the SDK imports from anywhere, with no `PYTHONPATH` juggling:
+
+```python
+from cleosdk import RobotHead, RobotError, CommandTimeout
+
+head = RobotHead(ip="192.168.1.50", verbose=True)  # verbose logs each 'ok' reply
+try:
+    head.move_head(yaw=30, pitch=0, roll=0)
+except RobotError as e:      # the robot refused the command, or the hardware faulted
+    print(e)
+except CommandTimeout as e:  # the robot never answered, even after retries
+    print(e)
+finally:
+    head.disconnect()
+```
+
+Both exceptions derive from `CleoError`, so catch that to handle either at once. A reply arriving is
+not proof the command worked — failures come back as an error status and are raised, never silently
+swallowed.
+
+The demos connect to `localhost` by default; pass `RobotHead(ip="<PI_IP>")` to target a remote Pi.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e .
+python -m cleosdk.demos.demo_move       # movement profiles
+python -m cleosdk.demos.demo_track      # camera tracking
+python -m cleosdk.demos.demo_video      # video stream
+python -m cleosdk.demos.demo_animation  # baked Blender animation
+python -m cleosdk.demos.demo_audio      # speech in and out
 ```
 
-Note: The project uses `hatchling` as the build backend (see `pyproject.toml`). Use your preferred tooling if you have an alternative workflow.
+## Running the daemon
 
-## Quick start — SDK demos (local or remote Pi)
-
-- Run a demo client that exercises the head (from the project root):
+Point the daemon at your serial adapter — `CLEO_SERIAL` overrides the default in `main.py`, which is
+how the same checkout runs on a development machine and on the Pi:
 
 ```bash
-# Recommended: after installing the package
-python -m cleosdk.demo_move
-
-# Or run the demo script directly (ensure PYTHONPATH includes project root)
-python cleosdk/demo_move.py
+CLEO_SERIAL=/dev/ttyUSB0 python pi_controller/main.py
 ```
 
-- By default the SDK connects to `localhost` on the ports used by the Pi daemon. To target a remote Pi, pass its IP to `RobotHead(ip="<PI_IP>")` in the demo or set the `ip` argument.
+`servo_ids` is hardcoded in [pi_controller/main.py](pi_controller/main.py) and must match your
+hardware.
 
-## Quick start — Pi daemon
+### ZMQ endpoints
 
-1. On the Raspberry Pi (or the device connected to servos), install the same requirements.
-2. Edit `pi_controller/main.py` and set `device_name` and `servo_ids` to match your hardware.
-3. Run the daemon:
+| Port | Pattern | Purpose |
+| --- | --- | --- |
+| 5555 | REQ/REP | Commands |
+| 5556 | PUB/SUB | Telemetry, 20 Hz |
+| 5557 | PUB/SUB | Video |
+| 5558 | PUB/SUB | Microphone |
+| 5559 | PUSH/PULL | Speaker (the only socket pointing *at* the Pi) |
+
+Commands and telemetry run unconditionally. **Video and audio are opt-in**: their sockets are bound
+at boot but stay silent until a client calls `start_video()` or `start_audio()`, so the camera and
+the microphone are not held open by a daemon nobody is talking to. `stop_video()`, `stop_audio()`
+and `disconnect()` release them again.
+
+### Audio
+
+`start_audio()` opens both directions; each is optional, so `start_audio(mic=False)` gives a head
+that only talks.
+
+```python
+head.start_audio()
+
+# Out: any 16-bit PCM. The Pi resamples to whatever rate it opened the device at,
+# so a TTS engine's native rate goes straight through.
+head.play_wav("greeting.wav", wait=True)
+head.flush_audio()               # barge-in: drop what is still queued
+
+# In: blocks of captured audio, oldest first, each carrying its own format.
+chunk = head.get_audio_chunk(timeout_ms=200)
+if chunk:
+    recognizer.AcceptWaveform(chunk.pcm)   # or chunk.samples for a numpy array
+```
+
+Unlike video, `get_audio_chunk()` does not skip to the newest message: only the latest camera frame
+is worth having, but speech *is* the sequence, so every block comes back in order and the caller is
+expected to keep up.
+
+`CLEO_AUDIO_DEVICE` picks a device by name fragment or index when a machine has several; by default
+the daemon takes the ReSpeaker if it is plugged in and the system default otherwise. To see what the
+Pi can actually see:
 
 ```bash
-python -m pi_controller.main
+python -c "import sys; sys.path.insert(0, 'pi_controller'); \
+           from network.audio import list_devices; list_devices()"
 ```
 
-The daemon exposes ZMQ endpoints (defaults in code):
+### Direction of arrival
 
-- Commands (REQ/REP): port 5555
-- Telemetry (PUB/SUB): port 5556
-- Video (PUB/SUB): port 5557
+A ReSpeaker also reports which way it heard a voice from. The angle does not travel in the audio —
+the array's DSP computes it and the Pi reads it over a vendor USB interface — so it is available
+both as a query and alongside each block of audio:
 
-## License
+```python
+d = head.get_direction()          # answers even with the microphone closed
+if d and d.speech:
+    print(f"someone is talking at {d.angle} deg")
 
-Add your preferred license here (e.g. MIT, Apache-2.0) or include a `LICENSE` file at the repository root.
+chunk = head.get_audio_chunk()    # or riding along with the audio it describes
+chunk.direction                   # Direction(angle=..., speech=...) or None
+```
 
----
+**Always check `.speech` before acting on `.angle`.** The board latches the last direction it heard a
+voice from and holds it through every silence, so an angle on its own is a memory rather than an
+observation — a head that follows it blindly will keep staring at someone who left. `demo_audio.py
+--follow` shows the intended shape: move only while `speech` is true, and rate-limit the moves.
+
+`angle` is in the array's frame, not the head's: 0–180° across the arc it can distinguish, centred on
+whichever way the board is physically mounted. `--offset` in the demo is where you correct for that,
+measured once by talking from straight ahead.
+
+Direction needs `pyusb` and permission to reach the USB device. Without either, everything above
+returns `None` and audio is unaffected — on a Pi that usually means adding a udev rule or putting the
+daemon's user in the right group.
+
+## Running on the Pi as a service
+
+`deploy/` contains everything needed to start the daemon at boot under systemd, so the Pi can be
+powered on headless. From the checkout on the Pi, after `uv sync`:
+
+```bash
+sudo deploy/install.sh
+```
+
+The script renders [deploy/cleo.service](deploy/cleo.service) with this checkout's path, user and
+interpreter, installs [deploy/99-cleo-servos.rules](deploy/99-cleo-servos.rules) with your adapter's
+USB serial number, and enables the unit for boot. It deliberately does **not** start the service —
+that energises the servos, so it stays a separate step:
+
+```bash
+sudo systemctl start cleo     # start now
+systemctl status cleo         # check it came up
+journalctl -u cleo -f         # follow the log
+sudo systemctl stop cleo      # torque off, port closed
+```
+
+Three details in the unit matter more than they look:
+
+- **`Restart=always` with `RestartSec=5`.** `ServoController` raises if the port will not open, so a
+  missing or slow-to-enumerate adapter would otherwise leave the Pi with no daemon after a reboot.
+- **`-u` on the interpreter.** journald hands the process a pipe rather than a tty, so Python
+  block-buffers stdout and every `print()` — including hardware faults — would sit in the buffer
+  instead of reaching the journal.
+- **The udev rule.** `/dev/ttyUSB*` numbering follows enumeration order and can move between
+  reboots. The rule pins the adapter to `/dev/cleo-servos`, which the unit passes as `CLEO_SERIAL`
+  and orders its startup against.
+
+`main.py` handles SIGTERM, which is how systemd stops a service, so `systemctl stop` and reboots
+unwind through the normal shutdown path: servo torque disabled, serial port closed, camera and audio
+device released.
+
+To run the service as a different user, or from a different checkout, re-run `install.sh` from there
+— or copy the unit to `/etc/systemd/system/cleo.service` and edit the `@...@` placeholders by hand.
+
+## Tests
+
+Both suites use the standard library `unittest`, so no extra packages are needed. Run them from the
+project root inside the `devenv` shell.
+
+**Unit tests** — fast, with the hardware and the network mocked out:
+
+```bash
+python -m unittest discover -s pi_controller/tests -t pi_controller
+```
+
+**End-to-end tests** — the real SDK against the real command listener and router over ZMQ on
+loopback, with only the servos and Ruckig mocked. They cover what unit tests cannot: the REQ socket
+reset, command resends, and the Pi's reply cache. Expect roughly 8 seconds, because they spend real
+time waiting for network timeouts to fire.
+
+```bash
+python e2e/test_reliability.py
+
+python e2e/test_reliability.py -v              # show each test as it runs
+python e2e/test_reliability.py TestLostReply   # one class
+python e2e/test_reliability.py -k verbose      # by substring
+```
+
+The audio path has its own end-to-end suite, with only PortAudio faked. It covers the two-part
+`[header, pcm]` framing in both directions and the Pi's resampling of whatever rate a client sends:
+
+```bash
+python e2e/test_audio.py
+```
+
+Both e2e suites start their own daemon on loopback ports counting up from 5700 (audio from 5800), so
+they neither need nor disturb a daemon already running on the default ports.
