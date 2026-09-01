@@ -10,6 +10,11 @@
     pkgs.git
     pkgs.zeromq       # The underlying C-library for fast networking
     pkgs.czmq         # High-level C bindings for ZeroMQ
+
+    # portaudio for Linux aarch64 builds
+    pkgs.portaudio
+    # For building Ruckig on aarch64 Linux
+    pkgs.cmake
   ];
 
   # 3. Python & Package Management

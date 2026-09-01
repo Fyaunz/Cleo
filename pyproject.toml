@@ -5,7 +5,12 @@ requires-python = ">=3.13"
 dependencies = [
     "pyzmq",
     "dynamixel-sdk",
-    "ruckig",
+    # >=0.19.4: 0.14 through 0.17 publish sdists only, and their CMake config uses
+    # the `cmake.targets` key that scikit-build-core >= 0.10 rejects -- so they fail
+    # to build and take the whole `uv sync` down with them. 0.19.4 ships wheels for
+    # macOS/Windows/x86_64-Linux and builds cleanly from source elsewhere (the Pi's
+    # aarch64 Linux has no wheel at any version and always compiles).
+    "ruckig>=0.19.4",
     "numpy",
     "scipy",
     "opencv-python",
