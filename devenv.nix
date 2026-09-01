@@ -5,6 +5,21 @@
   # Set a default IP for the PC to look for (you can override this in a .env file)
   env.ROBOT_IP = "192.168.1.50";
 
+  # manylinux wheels (numpy, scipy, opencv, vosk...) are prebuilt against system
+  # libs that nix's loader does not search for, so they fail at import, not install.
+  # Empty on macOS: those wheels are Mach-O and DYLD ignores this anyway.
+  env.LD_LIBRARY_PATH = lib.makeLibraryPath (lib.optionals pkgs.stdenv.isLinux [
+    pkgs.zlib                # libz          -- numpy, scipy, opencv, pillow
+    pkgs.stdenv.cc.cc.lib    # libstdc++/libgcc_s/libatomic -- almost everything
+    pkgs.glib                # libglib/libgthread -- opencv
+    pkgs.libGL               # libGL         -- opencv
+    pkgs.xorg.libX11
+    pkgs.xorg.libXext
+    pkgs.xorg.libSM
+    pkgs.xorg.libICE
+    pkgs.xorg.libxcb         # opencv's GUI backend, linked even when unused
+  ]);
+
   # 2. System Packages (C-Libraries and Tools)
   packages = [
     pkgs.git
