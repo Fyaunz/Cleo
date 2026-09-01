@@ -59,73 +59,55 @@ class ServoController:
         return max(self.MIN_TICK, min(self.MAX_TICK, ticks))
 
     # --- Thread-Safe Hardware Writes ---
+    def _write_goals(self, targets: dict, accel: int = 0, vel: int = 0):
+        """
+        Batch-writes Profile Accel + Profile Velocity + Goal Position for each
+        servo in one GroupSyncWrite broadcast.
+
+        `targets` maps dxl_id -> angle in degrees. `accel`/`vel` map to the
+        Profile Acceleration/Velocity registers (interpreted as ms in the
+        time-based profile configured in _initialize_servos).
+        """
+        # 1. Clear the parameter list from the previous call
+        self.sync_writer.clearParam()
+
+        # accel/vel are constant across servos, so build their bytes once.
+        accel_bytes = list(accel.to_bytes(4, byteorder='little', signed=True))
+        vel_bytes = list(vel.to_bytes(4, byteorder='little', signed=True))
+
+        for dxl_id, angle_deg in targets.items():
+            target_ticks = self._convert_to_ticks(angle_deg, "deg")
+            pos_bytes = list(target_ticks.to_bytes(4, byteorder='little', signed=True))
+
+            # Concatenate: 4 (Accel) + 4 (Vel) + 4 (Pos) = 12 bytes
+            self.sync_writer.addParam(dxl_id, accel_bytes + vel_bytes + pos_bytes)
+
+        # Broadcast the packet to all servos simultaneously
+        self.sync_writer.txPacket()
+
     def set_servos(self, m1: float, m2: float, m3: float):
-        """
-        Receives exact angles and 
-        writes them to the hardware using GroupSyncWrite.
-        """
-        targets = {
+        """Writes exact motor angles at max speed (accel=vel=0)."""
+        self._write_goals({
             self.servo_ids[0]: m1,
             self.servo_ids[1]: m2,
-            self.servo_ids[2]: m3
-        }
-        
-        # 1. Clear the parameter list from the previous loop iteration
-        self.sync_writer.clearParam()
-        
-        for dxl_id, angle_deg in targets.items():
-            target_ticks = int(self._convert_to_ticks(angle_deg, "deg"))
-            
-            # 2. Convert integers to 4-byte arrays (little-endian, signed)
-            accel_bytes = list((0).to_bytes(4, byteorder='little', signed=True))
-            vel_bytes = list((0).to_bytes(4, byteorder='little', signed=True))
-            pos_bytes = list(target_ticks.to_bytes(4, byteorder='little', signed=True))
-            
-            # 3. Concatenate the bytes: 4 (Accel) + 4 (Vel) + 4 (Pos) = 12 bytes
-            param_data = accel_bytes + vel_bytes + pos_bytes
-            
-            self.sync_writer.addParam(dxl_id, param_data)
-            
-        # 5. Broadcast the packet to all servos simultaneously
-        self.sync_writer.txPacket()
-    
-    def go_to(self, yaw: float, pitch: float, roll: float, t_total: int, t_accel: int):
-        """
-        Receives exact angles and 
-        writes them to the hardware using GroupSyncWrite.
-        """
+            self.servo_ids[2]: m3,
+        })
 
+    def go_to(self, yaw: float, pitch: float, roll: float, t_total: int, t_accel: int):
+        """Moves the head to a pose over a timed profile (time-based)."""
         m1_angle, m2_angle = self.solver.get_motor_angles(
-                        pitch_deg=pitch,
-                        roll_deg=roll
-                    )
-        m3_angle = yaw + 180.0 
+            pitch_deg=pitch,
+            roll_deg=roll,
+        )
+        m3_angle = yaw + 180.0
 
         targets = {
-            self.servo_ids[0]: m1_angle, 
+            self.servo_ids[0]: m1_angle,
             self.servo_ids[1]: m2_angle,
-            self.servo_ids[2]: m3_angle
+            self.servo_ids[2]: m3_angle,
         }
-
-        
-        # 1. Clear the parameter list from the previous loop iteration
-        self.sync_writer.clearParam()
-        
-        for dxl_id, angle_deg in targets.items():
-            target_ticks = int(self._convert_to_ticks(angle_deg, "deg"))
-            
-            # 2. Convert integers to 4-byte arrays (little-endian, signed)
-            accel_bytes = list(t_accel.to_bytes(4, byteorder='little', signed=True))
-            vel_bytes = list(t_total.to_bytes(4, byteorder='little', signed=True))
-            pos_bytes = list(target_ticks.to_bytes(4, byteorder='little', signed=True))
-            
-            # 3. Concatenate the bytes: 4 (Accel) + 4 (Vel) + 4 (Pos) = 12 bytes
-            param_data = accel_bytes + vel_bytes + pos_bytes
-            
-            self.sync_writer.addParam(dxl_id, param_data)
-            
-        # 5. Broadcast the packet to all servos simultaneously
-        self.sync_writer.txPacket()
+        self._write_goals(targets, accel=t_accel, vel=t_total)
+        return targets
 
     def get_single_position(self, dxl_id: int):
         """Helper to get just one motor's position in ticks."""

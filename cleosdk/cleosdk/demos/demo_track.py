@@ -2,11 +2,14 @@ import cv2
 import time
 import numpy as np
 import os
-from cleosdk.cleo import RobotHead
+from cleosdk import RobotHead
 
 def main():
-    head = RobotHead(ip="localhost") 
-    
+    head = RobotHead(ip="localhost")
+
+    # The daemon keeps the camera off until a client asks for it.
+    head.start_video()
+
     # Load the Face Detection AI
     haarcascade_path = os.path.join(os.path.dirname(cv2.__file__), "data", "haarcascade_frontalface_default.xml")
     face_cascade = cv2.CascadeClassifier(haarcascade_path)

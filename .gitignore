@@ -15,3 +15,14 @@ devenv.local.yaml
 #pycache
 __pycache__/
 *.pyc
+
+*/models
+
+# agent memory / working notes
+.agent_memory/
+
+dist
+
+CLAUDE.md
+
+.DS_Store

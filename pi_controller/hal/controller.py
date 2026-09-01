@@ -1,14 +1,16 @@
 # pi-daemon/hal/controller.py
 import threading
 import time
-from .solver import KinematicSolver
+from typing import Optional
 from ruckig import InputParameter, OutputParameter, Ruckig, Result
 
 class KinematicController:
-    def __init__(self, servo_controller, hz=50):
+    def __init__(self, servo_controller, hz=50, debug=False):
         self.servo_controller = servo_controller
         self.control_rate = 1.0 / hz
-        self.solver = KinematicSolver()
+        # Reuse the solver owned by the ServoController (stateless, no need for a second instance)
+        self.solver = servo_controller.solver
+        self.debug = debug
 
         self.running = False
         self.thread = None
@@ -45,14 +47,26 @@ class KinematicController:
             self.target['duration'] = duration
             print("Target Updated!")
 
-    def set_telemetry(self, yaw, pitch, roll, is_moving):
-        """Thread-safe way for the loop to update current hardware state."""
+    def set_telemetry(self, 
+                  yaw: Optional[float] = None, 
+                  pitch: Optional[float] = None, 
+                  roll: Optional[float] = None, 
+                  is_moving: Optional[bool] = None):
+    
         with self.lock:
-            self.telemetry['yaw'] = yaw
-            self.telemetry['pitch'] = pitch
-            self.telemetry['roll'] = roll
+            if yaw is not None:
+                self.telemetry['yaw'] = yaw
+                
+            if pitch is not None:
+                self.telemetry['pitch'] = pitch
+                
+            if roll is not None:
+                self.telemetry['roll'] = roll
+                
+            if is_moving is not None:
+                self.telemetry['is_moving'] = is_moving
+            
             self.telemetry['timestamp'] = time.time()
-            self.telemetry['is_moving'] = is_moving
 
     def get_telemetry(self) -> dict:
         """Thread-safe way for main.py to read current hardware state."""
@@ -92,7 +106,8 @@ class KinematicController:
             # 2. Generate trajectory step for the Head Angles
             res = otg.update(inp, out)
 
-            if res == Result.Working:
+            is_moving = (res == Result.Working)
+            if is_moving:
                 current_yaw = out.new_position[0]
                 current_pitch = out.new_position[1]
                 current_roll = out.new_position[2]
@@ -100,16 +115,17 @@ class KinematicController:
                 try:
                     # Convert the interpolated Head Angle into Motor Angles
                     m1_angle, m2_angle = self.solver.get_motor_angles(
-                        pitch_deg=current_pitch, 
+                        pitch_deg=current_pitch,
                         roll_deg=current_roll
                     )
-                    
+
                    # yaw angle
                     m3_angle = current_yaw + 180.0
-                
+
                     # 4. Write to Hardware
                     self.servo_controller.set_servos(m1=m1_angle, m2=m2_angle, m3=m3_angle)
-                    print(f"OTG Step | Yaw: {current_yaw:.2f}°, Pitch: {current_pitch:.2f}°, Roll: {current_roll:.2f}° -> M1: {m1_angle:.2f}°, M2: {m2_angle:.2f}°, M3: {m3_angle:.2f}°")
+                    if self.debug:
+                        print(f"OTG Step | Yaw: {current_yaw:.2f}°, Pitch: {current_pitch:.2f}°, Roll: {current_roll:.2f}° -> M1: {m1_angle:.2f}°, M2: {m2_angle:.2f}°, M3: {m3_angle:.2f}°")
                 except ValueError as e:
                     # If Ruckig generated an angle that physically binds the robot,
                     # the solver will catch it. We can log it and safely skip the write.
@@ -117,13 +133,15 @@ class KinematicController:
 
                 out.pass_to_input(inp)
 
-                # 5. Update Telemetry
+                # 5. Update Telemetry (position + moving state in one lock)
                 self.set_telemetry(
-                    yaw=current_yaw, 
-                    pitch=current_pitch, 
-                    roll=current_roll, 
-                    is_moving=(res == Result.Working)
+                    yaw=current_yaw,
+                    pitch=current_pitch,
+                    roll=current_roll,
+                    is_moving=is_moving,
                 )
+            else:
+                self.set_telemetry(is_moving=is_moving)
       
             # Timing Management
             elapsed = time.perf_counter() - start_time
@@ -132,7 +150,17 @@ class KinematicController:
                 time.sleep(sleep_time)
         
     def stop(self):
-        """Safely shuts down the motor thread."""
+        """Safely shuts down the motor thread.
+
+        The join is what releases the loop's Ruckig objects: they are locals of
+        _realtime_loop, and the thread is a daemon, so without this they are
+        still alive when the interpreter tears the ruckig extension down and
+        nanobind reports them as leaked instances.
+        """
         self.running = False
-        if self.thread:
-            self.thread.join()
+        if self.thread and self.thread.is_alive():
+            # One tick is control_rate seconds; anything beyond a few of those
+            # means the loop is wedged in a servo write, so do not hang forever.
+            self.thread.join(timeout=2.0)
+            if self.thread.is_alive():
+                print("Warning: kinematics thread did not stop within 2s")

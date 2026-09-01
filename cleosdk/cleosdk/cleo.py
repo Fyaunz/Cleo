@@ -1,21 +1,86 @@
-# robot_sdk/client.py
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 import numpy as np
 from scipy.spatial.transform import Rotation as R
+import itertools
 import uuid
+import wave
 import cv2
 import zmq
 import time
 import json
 
+
+class CleoError(RuntimeError):
+    """Base class for every error the SDK raises."""
+
+
+class CommandTimeout(CleoError):
+    """Raised when the robot never acknowledged a command, after every retry."""
+
+
+class RobotError(CleoError):
+    """Raised when the robot got the command but refused it or failed to run it.
+
+    The robot reports refusals in the reply body, so a reply arriving is not the
+    same as a command having worked.
+    """
+
+
+class Direction(NamedTuple):
+    """Where the microphone array last heard a voice.
+
+    `angle` is degrees clockwise in the array's own frame, not the head's -- 0
+    is whichever way the board is physically pointing, so a head that turns
+    towards a speaker needs an offset measured once for how it is mounted.
+
+    `speech` is the part that is easy to skip and should not be: the DSP latches
+    the last direction it heard a voice from and holds it through every silence,
+    so an angle with speech=False is a memory, not an observation.
+    """
+
+    angle: int
+    speech: bool
+
+
+class AudioChunk(NamedTuple):
+    """One block of microphone audio, carrying the format it was captured in.
+
+    The Pi describes every block it sends rather than assuming both ends agreed
+    on a rate beforehand, so `pcm` can go straight into a recogniser without the
+    caller hardcoding what the robot's microphone happens to be doing.
+
+    `direction` rides along when the head has an array that reports one, so
+    "what was said" and "where from" arrive together, already lined up in time.
+    """
+
+    pcm: bytes
+    rate: int
+    channels: int
+    width: int
+    seq: int
+    direction: Optional[Direction] = None
+
+    @property
+    def samples(self) -> np.ndarray:
+        """The block as int16, shaped (frames, channels)."""
+        return np.frombuffer(self.pcm, dtype=np.int16).reshape(-1, self.channels)
+
+
 class RobotHead:
-    def __init__(self, ip: str = "localhost", cmd_port=5555, telemetry_port=5556, video_port=5557):
+    def __init__(self, ip: str = "localhost", cmd_port=5555, telemetry_port=5556, video_port=5557,
+                 mic_port=5558, speaker_port=5559,
+                 cmd_timeout_ms: int = 2000, cmd_attempts: int = 3, verbose: bool = False):
         self.ip = ip
         self.cmd_port = cmd_port
         self.context = zmq.Context()
 
-        self.client_id = str(uuid.uuid4()) 
+        self.client_id = str(uuid.uuid4())
         print(f"Initialized with Client ID: {self.client_id[-4:]}")
+
+        self.cmd_timeout_ms = cmd_timeout_ms
+        self.cmd_attempts = cmd_attempts
+        self.verbose = verbose
+        self._seq = itertools.count(1)
 
         # 1. Command Socket (REQ)
         self.cmd_socket = self.context.socket(zmq.REQ)
@@ -31,33 +96,98 @@ class RobotHead:
         self.video_socket.connect(f"tcp://{self.ip}:{video_port}")
         self.video_socket.setsockopt_string(zmq.SUBSCRIBE, "")
 
-        # Pollers for non-blocking reads
+        # 4. Microphone Socket (SUB)
+        self.mic_socket = self.context.socket(zmq.SUB)
+        self.mic_socket.connect(f"tcp://{self.ip}:{mic_port}")
+        self.mic_socket.setsockopt_string(zmq.SUBSCRIBE, "")
+
+        self.speaker_socket = self.context.socket(zmq.PUSH)
+        # IMMEDIATE: queue only to a connection that actually completed.
+        self.speaker_socket.setsockopt(zmq.IMMEDIATE, 1)
+        self.speaker_socket.connect(f"tcp://{self.ip}:{speaker_port}")
+
         self.telemetry_poller = zmq.Poller()
         self.telemetry_poller.register(self.telemetry_socket, zmq.POLLIN)
-        
+
         self.video_poller = zmq.Poller()
         self.video_poller.register(self.video_socket, zmq.POLLIN)
 
         self.cmd_poller = zmq.Poller()
         self.cmd_poller.register(self.cmd_socket, zmq.POLLIN)
 
+        self.mic_poller = zmq.Poller()
+        self.mic_poller.register(self.mic_socket, zmq.POLLIN)
+
+        self.speaker_poller = zmq.Poller()
+        self.speaker_poller.register(self.speaker_socket, zmq.POLLOUT)
+
         self._last_telemetry = None
+        self._video_started = False
+        self._audio_started = False
+        self._audio_seq = itertools.count(1)
 
-        print(f"Commands: {cmd_port} | Telemetry: {telemetry_port} | Video: {video_port}")
+        print(f"Commands: {cmd_port} | Telemetry: {telemetry_port} | Video: {video_port} "
+              f"| Mic: {mic_port} | Speaker: {speaker_port}")
 
-    def _send_command(self, payload: dict, timeout_ms: int = 2000) -> dict:
+    def _check_reply(self, command: str, reply: dict, quiet: bool = False) -> dict:
+        """Turns the robot's reply into a return value or an exception.
+
+        """
+        status = reply.get("status")
+        message = reply.get("message", "")
+
+        if status != "ok":
+            raise RobotError(f"'{command}' rejected by robot: {message if message else reply}")
+
+        if self.verbose and not quiet:
+            print(f"[cleo] {command}: {message}")
+
+        return reply
+
+    def _send_command(self, payload: dict, timeout_ms: Optional[int] = None,
+                      attempts: Optional[int] = None, quiet: bool = False) -> dict:
+        """Sends a command and returns the robot's reply, resending if it goes missing.
+
+        A silent command and a silent reply look identical from the client side, so every
+        attempt reuses the same msg_id: the controller recognises the resend and replays
+        its original answer instead of moving the head twice.
+
+        Raises CommandTimeout if no attempt is acknowledged, or RobotError if the
+        robot answers but reports a failure.
+        """
+        timeout_ms = self.cmd_timeout_ms if timeout_ms is None else timeout_ms
+        attempts = self.cmd_attempts if attempts is None else attempts
+
+        payload = dict(payload)
         payload["client_id"] = self.client_id
-        self.cmd_socket.send_json(payload)
+        payload["msg_id"] = f"{self.client_id}:{next(self._seq)}"
 
-        events = dict(self.cmd_poller.poll(timeout_ms))
+        for attempt in range(1, attempts + 1):
+            self.cmd_socket.send_json(payload)
 
-        if self.cmd_socket in events:
-            return self.cmd_socket.recv_json() # type: ignore
-        else:
-            print(f"Network Timeout...")
-            self._reset_socket()
-            return {}
-        
+            events = dict(self.cmd_poller.poll(timeout_ms))
+            if self.cmd_socket not in events:
+                # A REQ socket stays stuck waiting for the lost reply, so the
+                # only way to send again is to throw the socket away.
+                print(f"Network Timeout on '{payload['command']}' "
+                      f"(attempt {attempt}/{attempts})")
+                self._reset_socket()
+                continue
+
+            reply: dict = self.cmd_socket.recv_json()  # type: ignore
+
+            reply_id = reply.get("msg_id")
+            if reply_id is not None and reply_id != payload["msg_id"]:
+                print(f"Ignoring reply meant for {reply_id}")
+                continue
+
+            return self._check_reply(payload["command"], reply, quiet)
+
+        raise CommandTimeout(
+            f"Robot did not acknowledge '{payload['command']}' after {attempts} attempts"
+        )
+
+
     def _reset_socket(self):
         """Destroys the stuck socket, creates a new one, and UPDATES THE POLLER."""
         
@@ -75,7 +205,6 @@ class RobotHead:
     def _go_to(self, yaw: float, pitch: float, roll: float, time_ms: int = 1000):
         """
         Moves multiple servos simultaneously. 
-        Example: head.go_to({"1": 90, "2": 45})
         """
         return self._send_command({
             "command": "go_to",
@@ -135,9 +264,9 @@ class RobotHead:
         self._send_command(payload)
 
         if wait:
-            # 1. Give the Pi's 50Hz thread a tiny fraction of a second to register 
+            # 1. Give the Pi's 50Hz thread a tiny fraction of a second to register
             # the new command and change its status to 'Working'
-            time.sleep(0.1) 
+            time.sleep(0.1)
             # 2. Poll the Pi at ~50Hz until it reports the movement is done
             while self.is_moving():
                 time.sleep(0.02)
@@ -181,6 +310,7 @@ class RobotHead:
             yaw=start_pos.get("yaw", 0.0), 
             pitch=start_pos.get("pitch", 0.0), 
             roll=start_pos.get("roll", 0.0), # Slower, smooth start
+            wait=True,
         )
 
         current_time = start_pos["time_sec"]
@@ -224,24 +354,41 @@ class RobotHead:
             return False
 
         print(f"Uploading {len(frames)} frames to Robot...")
-        
+
         # We attach the entire array to the network payload!
-        response = self._send_command({
+        self._send_command({
             "command": "upload_and_play",
             "frames": frames
         })
-        
-        print(f"Pi Response: {response}")
         return True
 
     def stop_animation(self):
         """Remotely aborts a playing animation on the Pi."""
         self._send_command({"command": "stop_animation"})
     
+    def start_video(self):
+        """Switches the robot's camera on.
+
+        The daemon boots with the stream off, so this has to be called before
+        get_video_frame() returns anything. The Pi opens the camera before it
+        answers -- hence the longer timeout -- so an 'ok' here means the device
+        really is streaming, but the first frames still need a moment to arrive.
+        """
+        reply = self._send_command({"command": "start_video"}, timeout_ms=5000)
+        self._video_started = True
+        return reply
+
+    def stop_video(self):
+        """Switches the robot's camera off and frees it for the next client."""
+        reply = self._send_command({"command": "stop_video"})
+        self._video_started = False
+        return reply
+
     def get_video_frame(self):
         """
         Fetches the newest video frame from cleo.
-        Returns an OpenCV BGR image array, or None.
+        Returns an OpenCV BGR image array, or None if the stream was never
+        started (see start_video) or no frame has arrived yet.
         """
         latest_frame_bytes = None
         
@@ -261,16 +408,218 @@ class RobotHead:
             
         return None
     
+    def start_audio(self, mic: bool = True, speaker: bool = True) -> dict:
+        """Switches the robot's microphone and speaker on.
+
+        The daemon boots with both closed, so this has to be called before
+        get_audio_chunk() returns anything or play_audio() is heard. The Pi opens
+        the device before it answers, and reports the format it settled on, which
+        is what the returned dict carries: mic_rate, mic_channels, speaker_rate,
+        speaker_channels.
+
+        The generous timeout is the point: the *first* open after the daemon
+        boots costs seconds -- measured at 7.7s against a ReSpeaker, against
+        0.15s for every one after it -- because the OS is setting up access to
+        the device for that process for the first time (on macOS including the
+        microphone permission check). Waiting longer costs nothing when the
+        device is warm, since this returns as soon as the reply lands.
+
+        The two directions are independent: pass speaker=False for a robot that
+        only listens, or mic=False for one that only talks.
+        """
+        reply = self._send_command(
+            {"command": "start_audio", "mic": mic, "speaker": speaker}, timeout_ms=30000)
+        self._audio_started = True
+
+        info = reply.get("message")
+        return info if isinstance(info, dict) else {}
+
+    def stop_audio(self, mic: bool = True, speaker: bool = True) -> dict:
+        """Closes the robot's microphone and speaker, freeing the device.
+
+        Also slower than a normal command: the Pi joins both worker threads
+        (up to 2s each) before it closes the device and answers, so the 2s
+        default would be tight enough to time out on a healthy robot.
+        """
+        reply = self._send_command({"command": "stop_audio", "mic": mic, "speaker": speaker},
+                                   timeout_ms=10000)
+        if mic and speaker:
+            self._audio_started = False
+
+        info = reply.get("message")
+        return info if isinstance(info, dict) else {}
+
+    def get_audio_chunk(self, timeout_ms: int = 0) -> Optional[AudioChunk]:
+        """The next block of microphone audio, oldest first.
+
+        Unlike get_video_frame this deliberately does not skip ahead to the
+        newest message. For video only the latest frame is worth having, but
+        speech *is* the sequence: drop blocks out of the middle and a recogniser
+        hears a different sentence. Consume this in a loop that keeps up --
+        the Pi's PUB socket starts dropping blocks if you fall far enough behind.
+
+        Returns None if nothing arrived within timeout_ms (0 = don't wait).
+        """
+        events = dict(self.mic_poller.poll(timeout_ms))
+        if self.mic_socket not in events:
+            return None
+
+        header_raw, pcm = self.mic_socket.recv_multipart()
+        header = json.loads(header_raw.decode())
+
+        direction = None
+        if "doa" in header:
+            direction = Direction(angle=int(header["doa"]),
+                                  speech=bool(header.get("speech", False)))
+
+        return AudioChunk(pcm=pcm,
+                          rate=int(header.get("rate", 16000)),
+                          channels=int(header.get("channels", 1)),
+                          width=int(header.get("width", 2)),
+                          seq=int(header.get("seq", 0)),
+                          direction=direction)
+
+    def play_audio(self, pcm: bytes, rate: int, channels: int = 1,
+                   chunk_ms: int = 40, wait: bool = False) -> float:
+        """Sends 16-bit PCM to the robot's speaker and returns its duration.
+
+        Whatever rate the audio is in is what gets sent: the Pi resamples to
+        whatever it opened the speaker at, so a TTS engine's native output can
+        go straight through without the caller matching formats.
+
+        Sent in chunk_ms slices so the Pi can start playing before the whole
+        utterance has arrived, and so flush_audio() can cut in mid-sentence.
+        With wait=True this blocks for roughly as long as the audio lasts --
+        approximate, since the last chunk still has to drain on the Pi.
+        """
+        if channels < 1:
+            raise ValueError(f"channels must be at least 1, got {channels}")
+
+        frame_bytes = channels * 2
+        duration = len(pcm) / (rate * frame_bytes) if rate else 0.0
+        step = max(1, int(rate * chunk_ms / 1000)) * frame_bytes
+        started = time.monotonic()
+
+        for offset in range(0, len(pcm), step):
+            self._push_audio({
+                "rate": rate,
+                "channels": channels,
+                "width": 2,
+                "seq": next(self._audio_seq),
+                "client_id": self.client_id,
+            }, pcm[offset:offset + step])
+
+        if wait:
+            time.sleep(max(0.0, duration - (time.monotonic() - started)))
+
+        return duration
+
+    def play_wav(self, filepath: str, chunk_ms: int = 40, wait: bool = False) -> float:
+        """Plays a 16-bit WAV file through the robot's speaker.
+
+        The natural pairing with a TTS engine that writes to a file, which most
+        of them do -- pyttsx3's save_to_file, piper, espeak -o.
+        """
+        with wave.open(filepath, "rb") as wav:
+            if wav.getsampwidth() != 2:
+                raise CleoError(
+                    f"'{filepath}' is {wav.getsampwidth() * 8}-bit; only 16-bit WAV is supported")
+            pcm = wav.readframes(wav.getnframes())
+            rate, channels = wav.getframerate(), wav.getnchannels()
+
+        return self.play_audio(pcm, rate=rate, channels=channels, chunk_ms=chunk_ms, wait=wait)
+
+    def get_direction(self) -> Optional[Direction]:
+        """Asks where the array last heard a voice. None if it cannot tell.
+
+        Answers with the microphone closed too -- the DSP on the board keeps
+        tracking whether or not anyone is reading samples -- so a head that only
+        wants to turn towards whoever is talking never has to stream audio.
+
+        Check `.speech` before acting on `.angle`: the board holds its last
+        direction through silence, so following the angle alone means chasing a
+        person who stopped talking a long time ago.
+        """
+        # quiet: a client that turns the head to face a speaker polls this.
+        reply = self._send_command({"command": "get_doa"}, quiet=True)
+
+        doa = reply.get("message")
+        if not isinstance(doa, dict):
+            return None
+        return Direction(angle=int(doa.get("angle", 0)), speech=bool(doa.get("speech", False)))
+
+    def flush_audio(self):
+        """Cuts off whatever the robot is still playing, mid-word if need be.
+
+        Barge-in: the person starts talking while the robot is halfway through a
+        reply. Simply stopping the sending side is not enough -- the Pi still has
+        everything already queued to get through first.
+        """
+        return self._send_command({"command": "flush_audio"})
+
+    def _push_audio(self, header: dict, pcm: bytes):
+        """Queues one block for the speaker, refusing to block forever.
+
+        A PUSH socket with nowhere to push blocks on send, so a daemon that was
+        never started would hang the caller instead of reporting anything. The
+        poll turns that into an error, while still letting a busy-but-alive Pi
+        apply backpressure.
+        """
+        deadline = time.monotonic() + self.cmd_timeout_ms / 1000
+
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0 and self.speaker_socket in dict(
+                    self.speaker_poller.poll(remaining_ms)):
+                try:
+                    self.speaker_socket.send_multipart(
+                        [json.dumps(header).encode(), pcm], zmq.DONTWAIT)
+                    return
+                except zmq.Again:
+                    continue  # lost the race to another sender; the deadline still holds
+
+            raise CleoError(
+                "Robot is not accepting audio -- is the daemon running and start_audio() called?")
+
     def is_moving(self) -> bool:
         """Asks the Pi if the Ruckig trajectory is currently in progress."""
-        response = self._send_command({"command": "is_moving"})
-        status: bool = response.get("message", False)
-        # Assuming your _send_command returns the data payload of the reply
-        return bool(status)
+        # quiet: the wait loop in move_head_ruckig polls this at ~50Hz.
+        reply = self._send_command({"command": "is_moving"}, quiet=True)
+        return bool(reply.get("message", False))
 
     def disconnect(self):
         """Closes the network connection cleanly."""
-        self._send_command({"command": "release_lock"})
-        self.cmd_socket.close()
-        self.telemetry_socket.close()
-        self.video_socket.close()
+        try:
+            if self._video_started:
+                # Nothing on the Pi turns the camera off on its own -- the lease
+                # expiring only frees the lock -- so a client that leaves without
+                # this leaves the camera running until the daemon restarts.
+                self.stop_video()
+        except CleoError as e:
+            print(f"Could not stop the video stream ({e}); continuing.")
+
+        try:
+            if self._audio_started:
+                # Same reasoning as the camera: nothing on the Pi closes the
+                # audio device on its own, so a client that leaves without this
+                # keeps the microphone open until the daemon restarts.
+                self.stop_audio()
+        except CleoError as e:
+            print(f"Could not stop the audio stream ({e}); continuing.")
+
+        try:
+            self._send_command({"command": "release_lock"})
+        except CleoError as e:
+            # The lock expires on its own, so an unreachable or unhappy robot
+            # must not stop us from freeing the sockets.
+            print(f"Could not release the lock cleanly ({e}); closing anyway.")
+        finally:
+            self.cmd_socket.close()
+            self.telemetry_socket.close()
+            self.video_socket.close()
+            self.mic_socket.close()
+            # LINGER=0: anything still queued for the speaker is stale by the time
+            # a disconnecting client cares, and without it close() waits for a Pi
+            # that may be exactly what went wrong.
+            self.speaker_socket.setsockopt(zmq.LINGER, 0)
+            self.speaker_socket.close()

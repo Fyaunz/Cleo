@@ -2,11 +2,8 @@
 
 {
   # 1. Environment Variables
-  # This makes sure Python can find both folders without messy sys.path.append() hacks
-  #env.PYTHONPATH = "$PWD/pi-controller:$PWD/client";
-  
   # Set a default IP for the PC to look for (you can override this in a .env file)
-  env.ROBOT_IP = "192.168.1.50"; 
+  env.ROBOT_IP = "192.168.1.50";
 
   # 2. System Packages (C-Libraries and Tools)
   packages = [
@@ -33,13 +30,13 @@
   };
 
   # 5. Initialization Script
+  # No PYTHONPATH munging needed: cleosdk is installed editable via uv (see
+  # pyproject.toml [tool.uv.sources]), and running `python pi_controller/main.py`
+  # puts pi_controller/ on sys.path automatically for its `from hal...` imports.
   enterShell = ''
-    # Safely append our custom folders to the existing PYTHONPATH
-    export PYTHONPATH="$PWD/pi-controller:$PWD/client-sdk:$PYTHONPATH"
-    
     echo "🤖 Robot Development Environment Loaded"
     echo "Python Version: $(python --version)"
-    echo "To run the Pi Controller: python pi-controller/main.py"
-    echo "To run the PC Client: python client-sdk/cleo-sdk.py"
+    echo "To run the Pi Controller: python pi_controller/main.py"
+    echo "To run an SDK demo:        python -m cleosdk.demos.demo_move"
   '';
 }

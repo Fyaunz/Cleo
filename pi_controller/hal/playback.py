@@ -33,7 +33,15 @@ class PlaybackEngine:
             self.thread.join()
 
     def _worker(self, frames):
-        """The high-speed local loop running entirely in the Pi's RAM."""
+        """The high-speed local loop running entirely in the Pi's RAM.
+
+        Frames are streamed directly to the servos via go_to() rather than
+        through the Ruckig realtime loop. The animations are pre-baked in
+        Blender and sampled at 100Hz, so each frame is already the exact
+        intended pose. Ruckig is a live trajectory planner that would re-plan
+        velocity/acceleration between steps, distorting motion that is already
+        correct -- so it is intentionally bypassed here.
+        """
         frame_interval = 0.010 # 100Hz clock
         print(f"Local Playback Started: {len(frames)} frames.")
 

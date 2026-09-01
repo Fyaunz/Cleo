@@ -32,6 +32,23 @@ class SessionManager:
             
         return False
 
+    def is_allowed(self, client_id: str) -> bool:
+        """Is this client the lock holder? Read-only, unlike check_access.
+
+        The audio playback thread asks this about every chunk it receives, and
+        must not claim the lock or refresh the lease by asking -- a client that
+        only ever pushes TTS would otherwise hold the robot forever, and a
+        stream of chunks would keep a dead client's lease alive. No lock is
+        taken: the worst a concurrent handover can do is misjudge one 20ms chunk.
+        """
+        if not client_id:
+            return False
+        if self.active_client_id is None:
+            return True
+        if time.time() - self.last_seen > self.timeout:
+            return True
+        return self.active_client_id == client_id
+
     def release(self, client_id: str):
         """Allows a client to gracefully release the robot when finished."""
         if self.active_client_id == client_id:

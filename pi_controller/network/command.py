@@ -16,6 +16,10 @@ class CommandListener:
             return self.socket.recv_json()
         return None
 
-    def send_reply(self, status: str, message: str = ""):
-        """Acknowledges the command (ZMQ REP sockets MUST reply)."""
-        self.socket.send_json({"status": status, "message": message})
+    def send_reply(self, status: str, message="", msg_id=None):
+        """Acknowledges the command (ZMQ REP sockets MUST reply).
+
+        msg_id is echoed so the client can tell this reply apart from the reply
+        to a command it has already given up on.
+        """
+        self.socket.send_json({"status": status, "message": message, "msg_id": msg_id})

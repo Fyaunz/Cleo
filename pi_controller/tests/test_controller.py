@@ -6,9 +6,14 @@ import os
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hal.controller import KinematicController
+from hal.solver import KinematicSolver
 
 # Create a dummy Mock ServoController so we don't need real serial hardware connected to test threading
 class MockServoController:
+    def __init__(self):
+        # Mirrors the real ServoController: KinematicController reuses this solver.
+        self.solver = KinematicSolver()
+
     def set_servos(self, m1, m2, m3): pass
     def shutdown(self): pass
 
