@@ -105,6 +105,26 @@ at boot but stay silent until a client calls `start_video()` or `start_audio()`,
 the microphone are not held open by a daemon nobody is talking to. `stop_video()`, `stop_audio()`
 and `disconnect()` release them again.
 
+### Video
+
+The daemon reaches the camera two ways and picks one when `start_video()` arrives:
+
+| backend | how | where |
+| --- | --- | --- |
+| `rpicam` | `rpicam-vid --codec mjpeg` in a subprocess, JPEGs read off its stdout | the Pi's CSI Camera Module |
+| `cv2` | `cv2.VideoCapture` plus `cv2.imencode` | USB webcams, and macOS during development |
+
+`auto` (the default) takes `rpicam` if `rpicam-vid` or `libcamera-vid` is on `PATH` and falls back to
+`cv2`. `CLEO_CAMERA=rpicam|cv2` pins it — useful on a Pi with a USB camera, where the CSI tools are
+installed but not what you want. `CLEO_RPICAM_BIN` overrides where the binary is found.
+
+The subprocess exists because the Camera Module is owned by libcamera, and picamera2 needs the
+libcamera Python bindings — distro packages built against the distro's CPython and glibc, not
+importable from the Nix-built interpreter devenv provides, and not carried by the PyPI package
+either. A pipe has no ABI, so one environment covers the Pi and the dev machine. It is also cheaper:
+`rpicam-vid` emits JPEG already, so the Pi path publishes frames verbatim and never runs
+`cv2.imencode`.
+
 ### Audio
 
 `start_audio()` opens both directions; each is optional, so `start_audio(mic=False)` gives a head

@@ -17,9 +17,11 @@ After=dev-cleo\x2dservos.device
 [Service]
 Type=simple
 User=@CLEO_USER@
-# dialout: the USB serial adapter. video: the camera VideoStreamer opens.
-# audio: the ReSpeaker. Without it PortAudio finds no devices at all and
-# start_audio fails with a device list that looks empty rather than wrong.
+# dialout: the USB serial adapter. video: the camera -- needed whether
+# VideoStreamer opens it through OpenCV or through the rpicam-vid subprocess,
+# which inherits these groups. audio: the ReSpeaker. Without it PortAudio finds
+# no devices at all and start_audio fails with a device list that looks empty
+# rather than wrong.
 SupplementaryGroups=dialout video audio
 WorkingDirectory=@CLEO_ROOT@
 
