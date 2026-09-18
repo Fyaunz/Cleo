@@ -4,19 +4,11 @@
 The ReSpeaker Flex is a plain USB audio device -- a mic array in, a speaker out --
 so the two halves are independent streams and get a socket each:
 
-    mic     PUB  on 5558   frames the Pi captured, for anyone listening
-    speaker PULL on 5559   PCM the client PUSHes at us, e.g. rendered TTS
+    mic     PUB  on 5558   
+    speaker PULL on 5559   
 
 Both are self-describing: every message is a two-part [header, pcm] where the
-JSON header carries rate/channels/width. That is what lets a client hand us
-whatever its TTS engine happened to emit -- 22.05 kHz mono is common -- without
-knowing anything about the speaker the Pi opened. `_convert_for_output` bridges
-the two, and does it continuously across chunks so the seams are not audible.
-
-Like the camera, nothing opens until a client sends start_audio: an idle capture
-stream costs the Pi real CPU and holds the device open against everything else on
-the machine. The playback port is unauthenticated in the same way the video port
-is -- pass `access_check` to limit it to whoever holds the session lock.
+JSON header carries rate/channels/width.
 """
 import json
 import threading
@@ -31,25 +23,18 @@ try:
     import usb.core
     import usb.util
 except ImportError:
-    # pyusb is optional. Without it the head simply has no sense of direction:
-    # audio in both directions works exactly as before and `doa` reads None.
+    # pyusb is optional. Without it DOA is unavailable
     usb = None
 
-# int16 is the only width on the wire. It is what PortAudio, Vosk and the wave
-# module all speak natively, so nothing in the chain has to convert.
+# int16 is what PortAudio, Vosk and the wave module speak natively
 SAMPLE_WIDTH = 2
 
-# Tried in order when no device is named. The Flex enumerates under a few
-# different names depending on the kernel and whether the XMOS firmware or the
-# generic USB-audio driver claims it, so match loosely and let list_devices()
-# settle any argument.
+# Tried in order when no device is named.
 DEVICE_HINTS = ("respeaker", "seeed", "xvf", "xmos")
 
 
 def list_devices() -> list[dict]:
     """Every audio device PortAudio can see, printed and returned.
-
-    The one thing worth running on the Pi before touching anything else:
 
         python -c "import sys; sys.path.insert(0, 'pi_controller'); \\
                    from network.audio import list_devices; list_devices()"
@@ -69,32 +54,19 @@ def list_devices() -> list[dict]:
 
 class DoaReader:
     """Direction of arrival, read from the ReSpeaker over USB.
-
-    The angle never appears in the audio: the XMOS DSP on the board computes it
-    and exposes it through a vendor control interface, so this is a USB
-    conversation running entirely beside PortAudio. Nothing here touches the
-    capture stream, and the reader works whether or not the mic is open.
-
-    Read-only by design. The same control interface can write parameters and
-    reboot the board, and none of that belongs on a path a network command can
-    reach.
+    Only exposed through a vendor usb control interface, read-only.
     """
 
     VENDOR_ID = 0x2886  # Seeed Studio
 
-    # (resource id, command id, payload length) from Seeed's control map. The
-    # product id deliberately is not pinned: the board ships under several as
-    # the firmware moves, and the control map is what actually has to match.
+    # (resource id, command id, payload length) from Seeed's control map
     DOA_VALUE = (20, 18, 4)
     VERSION = (48, 0, 3)
 
-    # The vendor tool uses 100s. That is fine for a shell script and hopeless
-    # here: this is polled from the capture thread, and one wedged transfer
-    # would take the microphone down with it for as long as it lasts.
+    # The vendor tool uses 100s.
     TIMEOUT_MS = 200
 
-    # A control transfer costs about a millisecond, and the DSP does not update
-    # faster than this anyway, so polling harder just burns USB bandwidth.
+    # A control transfer costs about a millisecond, and the DSP does not update faster
     MIN_INTERVAL = 0.05
 
     def __init__(self, vendor_id: int = VENDOR_ID):
@@ -159,10 +131,9 @@ class DoaReader:
     def read(self) -> dict | None:
         """The newest direction, or None if this head cannot report one.
 
-        Returns `{"angle": degrees, "speech": bool}`. **The angle only moves
-        while speech is true** -- the DSP latches the last direction it heard a
-        voice from and holds it through every silence, so a client that ignores
-        the flag will happily follow a speaker who stopped talking minutes ago.
+        Returns `{"angle": degrees, "speech": bool}`. 
+        
+        **The angle only moves while speech is true!**
         """
         if self._dev is None:
             return None
@@ -175,7 +146,7 @@ class DoaReader:
         if payload is None:
             return self._cached
 
-        # [angle low, angle high, speech detected, reserved]
+        # [angle low, angle high, speech detected]
         self._cached = {"angle": payload[0] | (payload[1] << 8),
                         "speech": bool(payload[2])}
         self._cached_at = now
@@ -217,8 +188,7 @@ def _resolve_device(pa, spec, kind: str):
     """Turns None / an index / a name fragment into a concrete (index, info).
 
     None means "the ReSpeaker if it is plugged in, otherwise whatever PortAudio
-    calls the default" -- so the daemon runs unmodified on a laptop with nothing
-    but built-in audio, which is how this gets developed.
+    calls the default"
     """
     channel_key = "maxInputChannels" if kind == "input" else "maxOutputChannels"
 
@@ -247,33 +217,22 @@ def _resolve_device(pa, spec, kind: str):
 
 
 class AudioStreamer:
-    """Publishes microphone audio and plays back whatever a client sends.
-
-    Built at boot and left idle; start_audio/stop_audio drive it. Each direction
-    can run on its own -- a client that only wants the robot to talk never opens
-    the mic.
+    """
+    Publishes microphone audio and plays back what a client sends.
     """
 
     def __init__(self, context: zmq.Context, mic_port: int = 5558, speaker_port: int = 5559,
                  device=None, mic_rate: int = 16000, mic_channels: int = 1,
                  speaker_rate=None, speaker_channels: int = 1,
                  chunk_frames: int = 1024, access_check=None, doa: bool = True):
-        """speaker_rate=None opens the device at its own default rate.
-
-        Worth leaving alone: the Flex runs at 16kHz natively, a laptop's card at
-        48kHz, and ALSA is happier when nobody argues with it. Clients are
-        unaffected either way, since the Pi converts whatever they send to the
-        rate it ended up with. mic_rate is pinned at 16kHz instead, because that
-        is what every speech recogniser wants and what the array already runs at.
+        """
+        speaker_rate=None opens the device at its own default rate which is preferable.
         """
         self.mic_socket = context.socket(zmq.PUB)
         self.mic_socket.bind(f"tcp://*:{mic_port}")
 
         self.speaker_socket = context.socket(zmq.PULL)
-        # A client uploads a whole utterance in one burst but it drains at 1x
-        # realtime, so the queue has to hold seconds of audio. PUSH blocks rather
-        # than drops when this fills, which is the backpressure we want: better a
-        # client that waits than a sentence with a hole in it.
+        # PUSH blocks rather than drops when this fills
         self.speaker_socket.setsockopt(zmq.RCVHWM, 2000)
         self.speaker_socket.bind(f"tcp://*:{speaker_port}")
 
@@ -288,12 +247,9 @@ class AudioStreamer:
         self.chunk_frames = chunk_frames
         self.access_check = access_check
 
-        # Opened lazily on the first start(): probing USB at construction would
-        # make the daemon's boot depend on a device nobody has asked for yet.
+        # Opened lazily on the first start()
         self.doa_reader = DoaReader() if doa else None
         self._doa_opened = False
-        # Its own lock, never the streamer's: stop() holds that one while it
-        # joins the capture thread, and the capture thread asks for direction.
         self._doa_lock = threading.Lock()
 
         self._pa = None
@@ -308,14 +264,10 @@ class AudioStreamer:
         self._seq = 0
         self._last_reject_log = 0.0
 
-        # Resampler carry, see _resample. Reset whenever playback (re)starts so a
-        # new utterance never interpolates against the tail of the last one.
         self._resample_phase = 0.0
         self._resample_tail = None
         self._resample_src = None
 
-        # start/stop arrive on the daemon's main loop, one at a time, but the lock
-        # keeps that from being an assumption the class depends on.
         self._lock = threading.Lock()
         print(f"Audio bound to ports {mic_port} (mic) and {speaker_port} (speaker), idle")
 
@@ -336,12 +288,8 @@ class AudioStreamer:
         return self.doa_reader is not None and self.doa_reader.available
 
     def get_doa(self) -> dict | None:
-        """The direction the board last heard a voice from, or None.
-
-        Deliberately independent of the capture stream: a client that only wants
-        to know where someone is standing does not have to subscribe to audio,
-        and this answers even with the microphone closed -- the DSP keeps
-        tracking regardless of whether the host is reading samples.
+        """
+        The direction the board last heard a voice from, or None.
         """
         if self.doa_reader is None:
             return None
@@ -349,12 +297,8 @@ class AudioStreamer:
         return self.doa_reader.read()
 
     def _open_doa(self) -> None:
-        """Opens the USB side once, whatever asks for it first.
-
-        The lock is held across the open, not just around the flag: the capture
-        thread and the command loop both come through here, and a second caller
-        that only checked the flag would read a device the first caller is still
-        opening and report no direction for the first chunk or two.
+        """
+        Opens the USB side once, whatever asks for it first.
         """
         if self.doa_reader is None or self._doa_opened:
             return
@@ -364,16 +308,12 @@ class AudioStreamer:
             self.doa_reader.open()
             self._doa_opened = True
 
-    # --- lifecycle ----------------------------------------------------------
 
     def start(self, mic: bool = True, speaker: bool = True) -> bool:
         """Opens the audio device and starts the requested directions.
 
-        Returns True if this call started something, False if everything asked
-        for was already running, and raises if the device will not open -- the
-        client asked for audio and has to hear that it did not get any. Opening
-        here rather than inside the threads is what makes that failure
-        reportable, the same contract as VideoStreamer.start().
+        Returns `True` if this call started something, `False` if everything asked
+        for was already running, and raises if the device will not open.
         """
         with self._lock:
             want_mic = mic and not self._mic_running
@@ -393,8 +333,6 @@ class AudioStreamer:
                     self._speaker_stream = self._open_output(pa)
                     opened.append(self._speaker_stream)
             except Exception:
-                # Half-open is worse than closed: the client gets an error but
-                # would still be holding a device nothing will ever drain.
                 for stream in opened:
                     stream.stop_stream()
                     stream.close()
@@ -412,8 +350,7 @@ class AudioStreamer:
                 self._mic_thread.start()
 
             if want_speaker:
-                # Whatever a client pushed while the speaker was closed is stale by
-                # now; playing it on start would be a voice from several minutes ago.
+                # Whatever a client pushed while the speaker was closed is stale by now
                 self._drain_speaker_socket()
                 self._reset_resampler()
                 self._speaker_running = True
@@ -426,14 +363,9 @@ class AudioStreamer:
     def stop(self, mic: bool = True, speaker: bool = True) -> bool:
         """Stops the requested directions and frees the device.
 
-        Returns True if this call stopped something. Holds the lock across the
-        joins so a start() racing in cannot reopen the device while the old
-        threads still own it.
+        Returns `True` if this call stopped something.
         """
         with self._lock:
-            # An open stream counts even when the flag says otherwise: a thread
-            # that died on the device being unplugged clears its own flag and
-            # leaves the stream behind, and nothing else would ever close it.
             stopping_mic = mic and (self._mic_running or self._mic_stream is not None)
             stopping_speaker = speaker and (
                 self._speaker_running or self._speaker_stream is not None)
@@ -474,10 +406,6 @@ class AudioStreamer:
 
     def flush_playback(self) -> None:
         """Drops everything queued for the speaker, mid-sentence if need be.
-
-        Barge-in: the robot is halfway through a reply and the person starts
-        talking. Without this the client can stop sending but the Pi still has
-        seconds of buffered speech to get through first.
         """
         self._flush_requested.set()
 
@@ -495,12 +423,6 @@ class AudioStreamer:
 
     def _open_input(self, pa):
         """Opens the capture stream, returning it with the channel count it took.
-
-        A mic array will not always open as mono: the ReSpeaker's firmware
-        exposes its microphones as one fixed multi-channel stream, and ALSA
-        refuses anything narrower. Retrying at the native width and reducing the
-        frames afterwards is what lets the same code run against a headset and
-        against the Flex.
         """
         index, info = _resolve_device(pa, self.device, "input")
         native = int(info.get("maxInputChannels", 0))
@@ -518,7 +440,7 @@ class AudioStreamer:
                                  rate=self.mic_rate, input=True,
                                  input_device_index=index,
                                  frames_per_buffer=self.chunk_frames)
-            except Exception as e:  # PortAudio raises OSError, but not only
+            except Exception as e:  # PortAudio raises OSError
                 last_error = e
                 continue
 
@@ -548,8 +470,6 @@ class AudioStreamer:
                 f"Failed to open speaker '{info.get('name')}' at {rate}Hz, "
                 f"{channels}ch: {e}") from e
 
-        # What we settled on is what _convert_for_output has to hit, and what the
-        # start_audio reply tells the client.
         self.speaker_rate = rate
         self.speaker_channels = channels
         print(f"Speaker: '{info.get('name')}' @ {self.speaker_rate}Hz, {channels}ch")
@@ -560,9 +480,6 @@ class AudioStreamer:
     def _capture_loop(self):
         try:
             while self._mic_running:
-                # A dropped buffer is a glitch; an exception here would end the
-                # stream for good, and the Pi drops buffers whenever the servo
-                # loop gets busy.
                 pcm = self._mic_stream.read(self.chunk_frames, exception_on_overflow=False)
 
                 if self._mic_capture_channels != self.mic_channels:
@@ -577,9 +494,6 @@ class AudioStreamer:
                     "t": time.time(),
                 }
 
-                # Ride along with the audio it describes: a client doing speech
-                # recognition gets "who said it, and from where" in one message,
-                # with no second round trip and no clock to line the two up on.
                 doa = self.get_doa()
                 if doa is not None:
                     header["doa"] = doa["angle"]
@@ -593,15 +507,11 @@ class AudioStreamer:
     def _reduce_capture(self, pcm: bytes) -> bytes:
         """Narrows a multi-channel capture down to the channels we publish.
 
-        Takes the first channels rather than averaging: on an array the
-        microphones sit centimetres apart, so summing them comb-filters the
-        result, and on the XMOS boards channel 0 is already the processed,
-        beamformed output that everything downstream actually wants.
+        On the ReSpeaker Flex channel 0 is processed.
         """
         frames = np.frombuffer(pcm, dtype=np.int16).reshape(-1, self._mic_capture_channels)
         return np.ascontiguousarray(frames[:, :self.mic_channels]).tobytes()
 
-    # --- speaker ------------------------------------------------------------
 
     def _playback_loop(self):
         try:
@@ -653,12 +563,8 @@ class AudioStreamer:
         return parts[1], header
 
     def _write(self, pcm: bytes):
-        """Writes to the device in device-sized slices.
-
-        stream.write blocks for as long as the audio it was handed lasts, so a
-        client that uploads a whole sentence in one message would make flush
-        wait out the sentence. Slicing keeps barge-in responsive no matter how
-        the client chose to chunk.
+        """
+        Writes to the device in device-sized slices.
         """
         step = self.chunk_frames * self.speaker_channels * SAMPLE_WIDTH
         for offset in range(0, len(pcm), step):
@@ -667,7 +573,7 @@ class AudioStreamer:
             self._speaker_stream.write(pcm[offset:offset + step])
 
     def _do_flush(self):
-        """Discards queued audio: ours, PortAudio's and the socket's."""
+        """Discards queued audio"""
         self._flush_requested.clear()
         drained = self._drain_speaker_socket()
         # stop/start is the only way to drop what PortAudio has already buffered.
@@ -691,11 +597,8 @@ class AudioStreamer:
         self._resample_src = None
 
     def _convert_for_output(self, pcm: bytes, header: dict) -> bytes:
-        """Brings a client's PCM into the format the speaker was opened with.
-
-        The fast path is a client that already matches and gets its bytes back
-        untouched; everything else is a TTS engine's native rate, which is
-        whatever it is.
+        """
+        Brings a client's PCM into the format the speaker was opened with.
         """
         src_rate = int(header.get("rate", self.speaker_rate))
         src_channels = max(1, int(header.get("channels", 1)))
@@ -703,15 +606,12 @@ class AudioStreamer:
         if src_rate == self.speaker_rate and src_channels == self.speaker_channels:
             return pcm
 
-        # Trim to whole frames before interpreting: a client that chunked its
-        # audio badly, or a message cut short, must not take the thread down.
+        # Trim to whole frames before interpreting
         whole = (len(pcm) // (SAMPLE_WIDTH * src_channels)) * SAMPLE_WIDTH * src_channels
         if whole == 0:
             return b""
         frames = np.frombuffer(pcm[:whole], dtype=np.int16).reshape(-1, src_channels)
 
-        # Channels first: fewer columns to resample, and a stereo-to-mono mix is
-        # the same signal either way round.
         frames = self._to_channels(frames, self.speaker_channels)
 
         if src_rate != self.speaker_rate:
@@ -728,8 +628,6 @@ class AudioStreamer:
         if src == dst:
             return frames
         if dst == 1:
-            # Averaging is right here: the channels are a stereo mix of one
-            # source, not microphones at different points in space.
             return frames.mean(axis=1, keepdims=True)
         if src == 1:
             return np.repeat(frames, dst, axis=1)
@@ -741,11 +639,6 @@ class AudioStreamer:
     def _resample(self, frames: np.ndarray, src_rate: int) -> np.ndarray:
         """Linear interpolation to the speaker's rate, continuous across chunks.
 
-        Resampling each chunk independently would restart the interpolation at
-        every boundary, and at 20ms chunks those discontinuities are an audible
-        buzz sitting under the speech. Carrying the last sample and the
-        fractional read position across calls makes the seams disappear.
-
         Coordinates: `ext` is the previous chunk's last sample followed by this
         chunk, so index 0 is exactly where the last call stopped reading.
         """
@@ -753,12 +646,11 @@ class AudioStreamer:
         if n == 0:
             return frames
 
+        # Calculate the step size for resampling
         step = src_rate / self.speaker_rate
         tail = self._resample_tail if self._resample_tail is not None else frames[:1]
         ext = np.concatenate((tail, frames)).astype(np.float32)
 
-        # Every output position must stay below n, where ext still has a sample
-        # on both sides to interpolate between.
         count = max(0, int(np.ceil((n - self._resample_phase) / step)))
         positions = self._resample_phase + step * np.arange(count)
 
@@ -767,8 +659,7 @@ class AudioStreamer:
         for c in range(frames.shape[1]):
             out[:, c] = np.interp(positions, source, ext[:, c])
 
-        # Where the next chunk should pick up, measured from its own index 0 --
-        # which will be this chunk's last sample.
+        # Where the next chunk should pick up, measured from its own index 0
         self._resample_phase = self._resample_phase + count * step - n
         self._resample_tail = frames[-1:]
         return out

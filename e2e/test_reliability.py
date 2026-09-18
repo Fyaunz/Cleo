@@ -172,6 +172,84 @@ class TestOkReporting(E2ETestBase):
         self.assertNotIn("is_moving", out)
 
 
+class TestRuckigWait(E2ETestBase):
+    def test_wait_gives_up_on_a_head_that_never_stops_moving(self):
+        """A trajectory that stops converging used to park the caller for good."""
+        self.daemon.controller.get_telemetry.return_value = {"is_moving": True}
+
+        with self.assertRaises(CommandTimeout) as ctx:
+            self.robot.move_head_ruckig(yaw=1, pitch=1, roll=1, wait=True, wait_timeout=0.5)
+        self.assertIn("still reports moving", str(ctx.exception))
+
+    def test_refusal_mid_wait_reaches_the_caller(self):
+        self.daemon.controller.get_telemetry.return_value = {"is_moving": True}
+        self.daemon.allow_access = False
+
+        with self.assertRaises(RobotError):
+            self.robot.move_head_ruckig(yaw=1, pitch=1, roll=1, wait=True)
+
+    def test_nonsense_limits_are_refused_before_the_head_moves(self):
+        for kwargs in ({"v_max": 0}, {"a_max": -1}, {"j_max": 0}, {"duration": 0.0}):
+            with self.subTest(**kwargs):
+                with self.assertRaises(ValueError):
+                    self.robot.move_head_ruckig(yaw=1, pitch=1, roll=1, **kwargs)
+
+        self.assertEqual(self.daemon.controller.set_target.call_count, 0)
+
+
+class TestEars(E2ETestBase):
+    """The ear DOFs, end to end: both motion paths and their own wait flag."""
+
+    def test_timed_ear_move_reaches_the_hardware(self):
+        reply = self.robot.move_ears(ear_left=30.0, ear_right=30.0, time_ms=600)
+
+        self.assertEqual(reply.get("status"), "ok")
+        kwargs = self.daemon.servo.go_to_ears.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (30.0, 30.0))
+        self.assertEqual(kwargs["t_total"], 600)
+
+    def test_ruckig_ear_move_reaches_the_controller(self):
+        self.robot.move_ears_ruckig(ear_left=45.0, ear_right=-45.0, wait=False)
+
+        kwargs = self.daemon.controller.set_ear_target.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (45.0, -45.0))
+        self.daemon.controller.set_target.assert_not_called()
+
+    def test_ear_wait_ignores_a_head_that_is_still_moving(self):
+        """The whole point of the second generator: an ear flick during a slow
+        head move must return as soon as the ears land, not wait out the neck."""
+        self.daemon.controller.get_telemetry.return_value = {
+            "is_moving": True, "ears_moving": False}
+
+        self.robot.move_ears_ruckig(ear_left=20.0, ear_right=20.0,
+                                    wait=True, wait_timeout=2.0)
+
+    def test_ear_wait_gives_up_on_ears_that_never_stop(self):
+        self.daemon.controller.get_telemetry.return_value = {"ears_moving": True}
+
+        with self.assertRaises(CommandTimeout) as ctx:
+            self.robot.move_ears_ruckig(ear_left=20.0, ear_right=20.0,
+                                        wait=True, wait_timeout=0.5)
+        self.assertIn("still report moving", str(ctx.exception))
+
+    def test_head_wait_ignores_ears_that_are_still_moving(self):
+        self.daemon.controller.get_telemetry.return_value = {
+            "is_moving": False, "ears_moving": True}
+
+        self.robot.move_head_ruckig(yaw=1, pitch=1, roll=1, wait=True, wait_timeout=2.0)
+
+    def test_move_ears_needs_at_least_one_side(self):
+        with self.assertRaises(ValueError):
+            self.robot.move_ears()
+        self.daemon.servo.go_to_ears.assert_not_called()
+
+    def test_head_move_can_carry_the_ears(self):
+        self.robot.move_head(yaw=10.0, pitch=0.0, roll=0.0, ear_left=15.0, ear_right=15.0)
+
+        kwargs = self.daemon.servo.go_to.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (15.0, 15.0))
+
+
 class TestErrorReporting(E2ETestBase):
     def test_refusal_raises(self):
         self.daemon.allow_access = False

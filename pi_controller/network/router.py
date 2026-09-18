@@ -6,15 +6,12 @@ from network.dedup import Reply, ReplyCache
 # Pure reads: re-running one on a resend is free and answers with fresher state
 # than a replay would. Keeping them out of the cache also stops is_moving, which
 # the SDK polls at ~50Hz, from evicting the movement commands that must not run twice.
-QUERY_COMMANDS = frozenset({"is_moving", "get_doa"})
+QUERY_COMMANDS = frozenset({"is_moving", "ears_moving", "get_doa"})
 
 
 class _ReplyRecorder:
-    """Forwards replies to the real listener while remembering what was sent.
-
-    Wrapping the listener keeps msg_id out of every send_reply call site below,
-    and enforces the REP socket's one-reply-per-request rule: a second send on a
-    REP socket raises EFSM and would wedge the daemon.
+    """
+    Forwards replies to the real listener while remembering what was sent.
     """
 
     def __init__(self, listener, msg_id):
@@ -35,9 +32,6 @@ def route_command(command_msg: dict, cmd_listener, session_manager, servo_contro
                   reply_cache: Optional[ReplyCache] = None, audio_streamer=None):
     """
     Parses incoming network commands and executes the corresponding hardware actions.
-
-    A command whose msg_id is already in reply_cache is a resend from a client
-    that never got our answer, so it is replayed rather than executed again.
     """
     msg_id = command_msg.get("msg_id")
 
@@ -91,10 +85,57 @@ def _dispatch(command_msg: dict, cmd_listener, session_manager, servo_controller
                     roll = command_msg.get("roll", 0.0)
                     t_total = command_msg.get("total_time_ms", 1000)
                     t_accel = command_msg.get("accel_time_ms", 200)
+                    # Absent, not zero: an omitted ear keeps its current pose
+                    # instead of being dragged back to neutral by a head move.
+                    ear_left = command_msg.get("ear_left")
+                    ear_right = command_msg.get("ear_right")
 
-                    targets = servo_controller.go_to(yaw, pitch, roll, t_total, t_accel)
+                    targets = servo_controller.go_to(yaw, pitch, roll, t_total, t_accel,
+                                                     ear_left=ear_left, ear_right=ear_right)
+                    # The servos, not Ruckig, just moved the head: hand the pose to
+                    # the loop or the next go_to_ruckig starts from a stale position.
+                    controller.sync_state(yaw=yaw, pitch=pitch, roll=roll,
+                                          ear_left=ear_left, ear_right=ear_right)
                     cmd_listener.send_reply("ok", f"Head moving to {targets} ticks")
-            
+
+            case "move_ears":
+                if not any(k in command_msg for k in ("ear_left", "ear_right")):
+                    cmd_listener.send_reply("error", "No ear positions provided")
+                else:
+                    targets = servo_controller.go_to_ears(
+                        ear_left=command_msg.get("ear_left"),
+                        ear_right=command_msg.get("ear_right"),
+                        t_total=command_msg.get("total_time_ms", 1000),
+                        t_accel=command_msg.get("accel_time_ms", 200),
+                    )
+                    controller.sync_state(ear_left=command_msg.get("ear_left"),
+                                          ear_right=command_msg.get("ear_right"))
+                    cmd_listener.send_reply("ok", f"Ears moving to {targets} ticks")
+
+            case "move_ears_ruckig":
+                controller.set_ear_target(
+                    ear_left=command_msg.get("ear_left", 0.0),
+                    ear_right=command_msg.get("ear_right", 0.0),
+                    v_max=command_msg.get("v_max", 200.0),
+                    a_max=command_msg.get("a_max", 1000.0),
+                    j_max=command_msg.get("j_max", 4000.0),
+                    duration=command_msg.get("duration")
+                )
+                cmd_listener.send_reply("ok", "Ear Trajectory Updated")
+
+            case "center_ears":
+                t_total = command_msg.get("total_time_ms", 1000)
+                servo_controller.go_to_ears(ear_left=0.0, ear_right=0.0,
+                                            t_total=t_total, t_accel=int(t_total / 3))
+                controller.sync_state(ear_left=0.0, ear_right=0.0)
+                cmd_listener.send_reply("ok", "Centering ears.")
+
+            case "ears_moving":
+                # Separate from is_moving so a client waiting on a head move is
+                # not held up by an ear twitch, and vice versa.
+                state: dict = controller.get_telemetry()
+                cmd_listener.send_reply("ok", state.get("ears_moving", False))
+
             case "go_to_ruckig":
                 controller.set_target(
                     yaw=command_msg.get("yaw", 0.0),
@@ -110,6 +151,7 @@ def _dispatch(command_msg: dict, cmd_listener, session_manager, servo_controller
             case "center_head":
                 t_total = command_msg.get("total_time_ms", 2000)
                 servo_controller.go_to(yaw=0.0, pitch=0.0, roll=0.0, t_total=t_total, t_accel=int(t_total/3))
+                controller.sync_state(yaw=0.0, pitch=0.0, roll=0.0)
                 cmd_listener.send_reply("ok", "Centering head.")
 
             case "is_moving":

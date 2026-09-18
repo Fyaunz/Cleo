@@ -204,6 +204,113 @@ class TestOtherCommands(RouterTestBase):
         self.assertEqual(self.listener.status, "error")
 
 
+class TestEarCommands(RouterTestBase):
+    """The ears are their own DOFs: both motion paths, independent of the head."""
+
+    def test_move_ears_uses_the_timed_profile_path(self):
+        self.route({"command": "move_ears", "ear_left": 30.0, "ear_right": -30.0,
+                    "total_time_ms": 800, "accel_time_ms": 200})
+
+        kwargs = self.servo.go_to_ears.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (30.0, -30.0))
+        self.assertEqual((kwargs["t_total"], kwargs["t_accel"]), (800, 200))
+        self.assertEqual(self.listener.status, "ok",
+                         f"router swallowed a failure: {self.listener.last}")
+
+    def test_neutral_ears_are_a_valid_target(self):
+        """0.0 is falsy but is the neutral ear pose, exactly as for the head."""
+        self.route({"command": "move_ears", "ear_left": 0.0, "ear_right": 0.0})
+
+        self.assertEqual(self.listener.status, "ok")
+        self.servo.go_to_ears.assert_called_once()
+
+    def test_one_ear_alone_is_a_valid_command(self):
+        self.route({"command": "move_ears", "ear_left": 20.0})
+
+        kwargs = self.servo.go_to_ears.call_args.kwargs
+        self.assertEqual(kwargs["ear_left"], 20.0)
+        self.assertIsNone(kwargs["ear_right"], "the unmentioned ear must not be commanded")
+
+    def test_move_ears_without_any_angle_is_rejected(self):
+        self.route({"command": "move_ears"})
+
+        self.assertEqual(self.listener.status, "error")
+        self.servo.go_to_ears.assert_not_called()
+
+    def test_move_ears_ruckig_forwards_limits(self):
+        self.route({"command": "move_ears_ruckig", "ear_left": 45.0, "ear_right": 45.0,
+                    "v_max": 300.0, "a_max": 1200.0, "j_max": 5000.0, "duration": 0.4})
+
+        kwargs = self.controller.set_ear_target.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (45.0, 45.0))
+        self.assertEqual(kwargs["v_max"], 300.0)
+        self.assertEqual(kwargs["duration"], 0.4)
+        self.assertEqual(self.listener.status, "ok")
+
+    def test_ear_ruckig_does_not_disturb_the_head_trajectory(self):
+        self.route({"command": "move_ears_ruckig", "ear_left": 45.0, "ear_right": 45.0})
+
+        self.controller.set_target.assert_not_called()
+
+    def test_head_ruckig_does_not_disturb_the_ears(self):
+        self.route({"command": "go_to_ruckig", "yaw": 10.0, "pitch": 0.0, "roll": 0.0})
+
+        self.controller.set_ear_target.assert_not_called()
+
+    def test_go_to_carries_ears_when_given(self):
+        self.route({"command": "go_to", "yaw": 10.0, "pitch": 0.0, "roll": 0.0,
+                    "ear_left": 25.0, "ear_right": 25.0})
+
+        kwargs = self.servo.go_to.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (25.0, 25.0))
+
+    def test_go_to_without_ears_leaves_them_uncommanded(self):
+        """An omitted ear must stay put, not be dragged to neutral by a head move."""
+        self.route({"command": "go_to", "yaw": 10.0, "pitch": 0.0, "roll": 0.0})
+
+        kwargs = self.servo.go_to.call_args.kwargs
+        self.assertIsNone(kwargs["ear_left"])
+        self.assertIsNone(kwargs["ear_right"])
+
+    def test_center_ears(self):
+        self.route({"command": "center_ears", "total_time_ms": 900})
+
+        kwargs = self.servo.go_to_ears.call_args.kwargs
+        self.assertEqual((kwargs["ear_left"], kwargs["ear_right"]), (0.0, 0.0))
+        self.assertEqual((kwargs["t_total"], kwargs["t_accel"]), (900, 300))
+        self.assertEqual(self.listener.status, "ok")
+
+    def test_ears_moving_reports_controller_state(self):
+        self.controller.get_telemetry.return_value = {"is_moving": False, "ears_moving": True}
+        self.route({"command": "ears_moving"})
+
+        self.assertEqual(self.listener.last, ("ok", True))
+
+    def test_ears_moving_is_answered_fresh_not_replayed(self):
+        """move_ears_ruckig(wait=True) polls this at ~50Hz, like is_moving."""
+        self.controller.get_telemetry.return_value = {"ears_moving": True}
+        self.route({"command": "ears_moving", "msg_id": "client-1:1"})
+
+        self.controller.get_telemetry.return_value = {"ears_moving": False}
+        self.route({"command": "ears_moving", "msg_id": "client-1:1"})
+
+        self.assertEqual(self.listener.last, ("ok", False), "resent query replayed a stale state")
+
+    def test_ear_hardware_error_becomes_error_reply(self):
+        self.servo.go_to_ears.side_effect = ValueError("This head has no ear servos configured")
+        self.route({"command": "move_ears", "ear_left": 10.0})
+
+        self.assertEqual(self.listener.status, "error")
+
+    def test_lock_gate_guards_the_ear_commands(self):
+        self.session.allow = False
+        for cmd in ("move_ears", "move_ears_ruckig", "center_ears"):
+            self.route({"command": cmd, "ear_left": 10.0, "ear_right": 10.0})
+
+        self.servo.go_to_ears.assert_not_called()
+        self.controller.set_ear_target.assert_not_called()
+
+
 class TestVideoCommands(RouterTestBase):
     """The camera is off at boot, so the client owns switching it on and off."""
 

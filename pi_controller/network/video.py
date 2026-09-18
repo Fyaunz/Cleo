@@ -8,21 +8,6 @@ reachable the same way:
              reading finished JPEGs off its stdout. The Pi path.
     cv2      cv2.VideoCapture, encoding each frame with cv2.imencode. USB
              webcams, and macOS during development.
-
-Why a subprocess on the Pi rather than a library: the Camera Module is owned by
-libcamera, and the Python route to it (picamera2) needs the libcamera bindings,
-which ship only as distro packages built against the distro's CPython and its
-glibc. They are not importable from the Nix-built interpreter devenv provides,
-and `pip install picamera2` does not help -- the PyPI package deliberately does
-not carry the bindings. A pipe has no ABI, so the entire camera stack stays
-inside the Debian binary and this side only reads bytes. That keeps one
-environment for the dev machine and the Pi.
-
-It also happens to be cheaper: rpicam-vid emits JPEG already, so the Pi path
-publishes frames verbatim and never runs cv2.imencode at all.
-
-Which source is used is decided at start(), not at construction, so a camera
-plugged in after boot is still found. CLEO_CAMERA=rpicam|cv2 pins it.
 """
 import os
 import select
@@ -37,33 +22,27 @@ import zmq
 try:
     import cv2
 except ImportError:
-    # Optional, and only for the cv2 source. A Pi deployment driving the CSI
-    # camera through rpicam-vid needs no OpenCV at all; asking for backend
-    # "cv2" without it is the one thing that fails, and it says so.
+    # Optional, and only for the cv2 source
     cv2 = None
 
-# Both sources produce this. Small on purpose: these frames cross a network.
+# Set low to reduce network load. Can be increased
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
 FRAME_RATE = 30
 JPEG_QUALITY = 80
 
-# rpicam-vid was called libcamera-vid before Bookworm renamed the tools, and
-# the old name is still a symlink on plenty of installs. Try both.
 RPICAM_BINARIES = ("rpicam-vid", "libcamera-vid")
 
-# How long start() waits for the first JPEG before calling the camera broken.
-# The first frame costs a sensor mode switch and AGC/AWB convergence, which is
-# comfortably under a second on a Camera Module 3; the rest of this budget is
-# for a Pi Zero under load. Well inside the SDK's start_video timeout.
+# Camera Module mounted upside down inside Cleo
+MOUNT_ROTATION = 180
+VALID_ROTATIONS = (0, 180)
+
 FIRST_FRAME_TIMEOUT = 5.0
 
-# One read syscall's worth. A 640x480 q80 JPEG is roughly 40-60 kB, so this
-# pulls a frame in a couple of reads without ever blocking on a full one.
+# One read syscall's worth.
 READ_SIZE = 65536
 
-# A desync (or a source that turns out not to be MJPEG at all) must not grow the
-# buffer without limit. Far above any single frame at this resolution.
+#no growing the buffer infinitely
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 _SOI = b"\xff\xd8"  # start of image
@@ -71,11 +50,8 @@ _EOI = b"\xff\xd9"  # end of image
 
 
 def find_rpicam() -> str | None:
-    """Path to the rpicam-vid binary, or None if this machine has no such thing.
-
-    CLEO_RPICAM_BIN overrides the search, which is how the tests point this at a
-    fake camera and how a Pi with the tools installed somewhere unusual is told
-    where to look.
+    """
+    Path to the rpicam-vid binary, or None if this machine has no such thing.
     """
     override = os.environ.get("CLEO_RPICAM_BIN")
     if override:
@@ -88,14 +64,28 @@ def find_rpicam() -> str | None:
     return None
 
 
-class _MjpegBuffer:
-    """Reassembles the JPEGs in an MJPEG byte stream.
+def _parse_rotation(spec) -> int | None:
+    """
+    A rotation from a constructor argument or CLEO_CAMERA_ROTATION.
+    """
+    if spec is None or spec == "":
+        return None
 
-    rpicam-vid writes complete JPEGs back to back with no container and no
-    frame lengths, so the only framing available is the markers inside the
-    format itself: FFD8 opens an image, FFD9 closes it. Every literal FF in the
-    entropy-coded data is byte-stuffed as FF 00, so a bare FFD9 really is the
-    end of a frame.
+    try:
+        rotation = int(spec)
+    except (TypeError, ValueError):
+        raise RuntimeError(f"Camera rotation {spec!r} is not a number.") from None
+
+    if rotation not in VALID_ROTATIONS:
+        raise RuntimeError(
+            f"Camera rotation {rotation} is not supported, expected "
+            f"{' or '.join(str(r) for r in VALID_ROTATIONS)}.")
+    return rotation
+
+
+class _MjpegBuffer:
+    """
+    Reassembles the JPEGs in an MJPEG byte stream.
     """
 
     def __init__(self, max_frame_bytes: int = MAX_FRAME_BYTES):
@@ -109,15 +99,13 @@ class _MjpegBuffer:
         """The next complete frame, or None if one has not arrived yet."""
         start = self._buf.find(_SOI)
         if start < 0:
-            # No frame can begin in what we are holding -- except that the last
-            # byte may be the FF of a marker split across two reads.
             del self._buf[:max(0, len(self._buf) - 1)]
             return None
 
         end = self._buf.find(_EOI, start + 2)
         if end < 0:
             # Keep the buffer anchored at the SOI so the partial frame survives
-            # until the rest of it turns up, and drop anything before it.
+            # until the rest of it turns up
             del self._buf[:start]
             if len(self._buf) > self._max_frame_bytes:
                 print(f"Video: no JPEG end marker in {len(self._buf)} bytes, resyncing.")
@@ -134,9 +122,10 @@ class _RpicamSource:
 
     name = "rpicam"
 
-    def __init__(self, binary: str, camera_index: int = 0):
+    def __init__(self, binary: str, camera_index: int = 0, rotation: int = MOUNT_ROTATION):
         self.binary = binary
         self.camera_index = camera_index
+        self.rotation = rotation
         self._proc = None
         self._buffer = _MjpegBuffer()
         self._stderr_tail = deque(maxlen=10)
@@ -144,43 +133,37 @@ class _RpicamSource:
         self._first_frame = None
 
     def _argv(self) -> list[str]:
+        # Rotating here is easier.
+        rotation = ["--rotation", str(self.rotation)] if self.rotation else []
         return [
             self.binary,
             "--camera", str(self.camera_index),
+            *rotation,
             "--codec", "mjpeg",
             "--width", str(FRAME_WIDTH),
             "--height", str(FRAME_HEIGHT),
             "--framerate", str(FRAME_RATE),
             "--quality", str(JPEG_QUALITY),
-            # 0 means run until we kill it; the default stops after 5 seconds.
+            # 0 means run until it is killed
             "--timeout", "0",
             "--nopreview",
-            # Push each frame out as it is encoded instead of letting it sit in
-            # a stdio buffer, which is the difference between ~30 ms and a
-            # third of a second of latency on the wire.
+            # Push each frame out as it is encoded
             "--flush",
             "--output", "-",
         ]
 
     def open(self) -> None:
-        """Spawns the camera process and waits for it to produce a frame.
-
-        Raises if it dies or stays silent. Waiting for a real frame rather than
-        just a successful spawn is the point: rpicam-vid exits with a message on
-        stderr when there is no camera, and a bare Popen() would succeed anyway
-        and leave the client subscribed to a socket nothing ever publishes on.
         """
-        # bufsize=0 keeps stdout a raw pipe, so a read returns whatever has
-        # arrived instead of waiting to fill a buffer.
+        Spawns the camera process and waits for it to produce a frame.
+        """
+        # bufsize=0 keeps stdout a raw pipe
         self._proc = subprocess.Popen(
             self._argv(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
         )
-
-        # rpicam-vid is chatty on stderr, and a full stderr pipe blocks the
-        # whole process. Drain it, keeping the tail for the error message.
+        # much on stderr, keeps only tail for error messagesxs
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(self._proc.stderr,), daemon=True)
         self._stderr_thread.start()
@@ -211,8 +194,6 @@ class _RpicamSource:
                 return
 
     def frames(self):
-        # The frame open() already pulled off the pipe to prove the camera works
-        # is a real one; publish it rather than throwing away the wait.
         if self._first_frame is not None:
             frame, self._first_frame = self._first_frame, None
             yield frame
@@ -227,12 +208,8 @@ class _RpicamSource:
                 yield frame
 
     def interrupt(self) -> None:
-        """Unblocks a grabber thread parked in read().
-
-        A pipe read has no timeout, so unlike the cv2 source this one cannot be
-        stopped by clearing a flag -- the thread would sit in the read until the
-        camera happened to send something. Killing the process closes the write
-        end and the read returns EOF. Safe to call from another thread.
+        """
+        Unblocks a grabber thread parked in read().
         """
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
@@ -250,8 +227,6 @@ class _RpicamSource:
                 proc.kill()
                 proc.wait(timeout=2.0)
 
-        # Let the drain finish before the pipe goes away: closing it underneath
-        # the reader loses the last lines, which are the ones worth having.
         if self._stderr_thread:
             self._stderr_thread.join(timeout=1.0)
 
@@ -282,12 +257,8 @@ class _RpicamSource:
             pass
 
     def _stderr_hint(self) -> str:
-        """Whatever the camera said on its way out, for the error message.
-
-        Both callers close() first, so the process is gone and the drain thread
-        is about to see EOF -- but "about to" is a race, and the one line that
-        explains the failure ("no cameras available") is exactly the line that
-        would be missing. Wait for the drain to finish before giving up on it.
+        """
+        Whatever the camera output on its way out, for the error message.
         """
         if self._stderr_thread:
             self._stderr_thread.join(timeout=1.0)
@@ -297,12 +268,13 @@ class _RpicamSource:
 
 
 class _Cv2Source:
-    """A V4L2 / AVFoundation camera, via OpenCV. USB webcams and the Mac."""
+    """A V4L2 / AVFoundation camera, via OpenCV."""
 
     name = "cv2"
 
-    def __init__(self, camera_index: int = 0):
+    def __init__(self, camera_index: int = 0, rotation: int = 0):
         self.camera_index = camera_index
+        self.rotation = rotation
         self.cap = None
 
     def open(self) -> None:
@@ -320,6 +292,9 @@ class _Cv2Source:
         while True:
             ret, frame = self.cap.read()
             if ret:
+                if self.rotation == 180:
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
+
                 ok, buffer = cv2.imencode(
                     ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
                 if ok:
@@ -330,11 +305,8 @@ class _Cv2Source:
             time.sleep(1 / FRAME_RATE)
 
     def interrupt(self) -> None:
-        """Nothing to do: cap.read() returns within a frame time on its own.
-
-        Releasing the capture here instead would be releasing it underneath a
-        thread that is inside read(), which is not something OpenCV survives.
-        stop() joins the thread and the loop releases it on the way out.
+        """
+        Nothing to do: cap.read() returns within a frame time on its own.
         """
 
     def close(self) -> None:
@@ -344,26 +316,22 @@ class _Cv2Source:
 
 
 class VideoStreamer:
-    """Publishes JPEG frames on a PUB socket, but only while a client wants them.
-
-    The daemon builds this at boot and leaves it idle: grabbing and encoding
-    frames nobody subscribes to costs the Pi real CPU, and it keeps the camera
-    LED off until someone actually asks. start_video/stop_video drive it.
+    """
+    Publishes JPEG frames on a PUB socket, but only while a client wants them.
     """
 
     def __init__(self, context: zmq.Context, port: int = 5557, camera_index: int = 0,
-                 backend: str | None = None):
+                 backend: str | None = None, rotation: int | None = None):
         self.socket = context.socket(zmq.PUB)
         self.socket.bind(f"tcp://*:{port}")
         self.camera_index = camera_index
-        # "auto" resolves at start(), so a camera plugged in after the daemon
-        # booted is still found and construction stays free of side effects.
+        # "auto" resolves at start()
         self.backend = backend or os.environ.get("CLEO_CAMERA", "auto")
+        self.rotation = _parse_rotation(
+            rotation if rotation is not None else os.environ.get("CLEO_CAMERA_ROTATION"))
         self.running = False
         self.thread = None
         self.source = None
-        # start/stop arrive on the daemon's main loop, one at a time, but the
-        # lock keeps that from being an assumption the class depends on.
         self._lock = threading.Lock()
         print(f"Video Publisher bound to port {port} "
               f"(Camera: {camera_index}, backend: {self.backend}, idle)")
@@ -383,30 +351,27 @@ class VideoStreamer:
                 raise RuntimeError(
                     "No rpicam-vid or libcamera-vid on PATH. Install rpicam-apps, "
                     "or set CLEO_CAMERA=cv2 for a USB camera.")
-            return _RpicamSource(binary, self.camera_index)
+            return _RpicamSource(
+                binary, self.camera_index,
+                MOUNT_ROTATION if self.rotation is None else self.rotation)
 
         if backend == "cv2":
             if cv2 is None:
                 raise RuntimeError("CLEO_CAMERA=cv2 but opencv-python is not installed.")
-            return _Cv2Source(self.camera_index)
+            return _Cv2Source(self.camera_index, 0 if self.rotation is None else self.rotation)
 
         raise RuntimeError(f"Unknown camera backend {backend!r}, expected rpicam, cv2 or auto.")
 
     def start(self) -> bool:
         """Opens the camera and starts the grabber thread.
 
-        Returns True if this call started the stream, False if it was already
-        running, and raises if the camera will not open -- the client asked for
-        video and has to hear that it did not get any. Opening here rather than
-        inside the thread is what makes that failure reportable; it stalls the
-        main loop for as long as the camera takes to enumerate, once, on demand.
+        Returns `True` if this call started the stream, `False` if it was already
+        running, and raises if the camera will not open
         """
         with self._lock:
             if self.running:
                 return False
 
-            # Raises on failure, having cleaned up after itself, so a failed
-            # start leaves the streamer exactly as idle as it was before.
             source = self._make_source()
             source.open()
 
@@ -414,7 +379,7 @@ class VideoStreamer:
             self.running = True
             self.thread = threading.Thread(target=self._stream_loop, args=(source,), daemon=True)
             self.thread.start()
-            print(f"Video stream started ({source.name}).")
+            print(f"Video stream started ({source.name}, rotation {source.rotation}).")
             return True
 
     def _stream_loop(self, source):
@@ -427,7 +392,7 @@ class VideoStreamer:
             print(f"Video stream ended on error: {exc}")
         finally:
             # Release even if the loop dies on an exception, or the next start()
-            # finds the device still busy and the camera stays dark for good.
+            # finds the device still busy and the camera stays dark
             source.close()
             # A source that ended by itself (camera unplugged, process killed)
             # leaves the streamer idle rather than claiming to stream, so the
@@ -438,9 +403,8 @@ class VideoStreamer:
     def stop(self) -> bool:
         """Stops the grabber and releases the camera.
 
-        Returns True if this call stopped a running stream, False if there was
-        nothing to stop. Holds the lock across the join so a start() racing in
-        cannot reopen the camera while the old thread still owns it.
+        Returns `True` if this call stopped a running stream, `False` if there was
+        nothing to stop.
         """
         with self._lock:
             if not self.running:

@@ -15,7 +15,11 @@ class CleoError(RuntimeError):
 
 
 class CommandTimeout(CleoError):
-    """Raised when the robot never acknowledged a command, after every retry."""
+    """Raised when the robot never acknowledged a command, after every retry.
+
+    Also raised when it acknowledged but never reported the work finished, as a
+    trajectory that stops reaching its target does.
+    """
 
 
 class RobotError(CleoError):
@@ -24,6 +28,12 @@ class RobotError(CleoError):
     The robot reports refusals in the reply body, so a reply arriving is not the
     same as a command having worked.
     """
+
+
+# How long move_head_ruckig(wait=True) keeps polling before it gives up, on top
+# of any requested duration. Generous on purpose: it exists to break a hang, not
+# to time a move, and a slow trajectory must not trip it.
+DEFAULT_MOVE_WAIT_S = 60.0
 
 
 class Direction(NamedTuple):
@@ -202,18 +212,26 @@ class RobotHead:
         
         self.cmd_poller.register(self.cmd_socket, zmq.POLLIN)
 
-    def _go_to(self, yaw: float, pitch: float, roll: float, time_ms: int = 1000):
+    def _go_to(self, yaw: float, pitch: float, roll: float, time_ms: int = 1000,
+               ear_left: Optional[float] = None, ear_right: Optional[float] = None):
         """
-        Moves multiple servos simultaneously. 
+        Moves multiple servos simultaneously.
         """
-        return self._send_command({
+        payload = {
             "command": "go_to",
             "yaw": yaw,
             "pitch": pitch,
             "roll": roll,
             "total_time_ms": time_ms,
             "accel_time_ms": int(time_ms / 3)
-        })
+        }
+        # Omitted rather than sent as 0.0: an ear the caller did not mention keeps
+        # the pose it is in instead of being pulled back to neutral by a head move.
+        if ear_left is not None:
+            payload["ear_left"] = ear_left
+        if ear_right is not None:
+            payload["ear_right"] = ear_right
+        return self._send_command(payload)
 
     def center(self, time_ms: int = 2000):
         """Centers the head smoothly."""
@@ -232,22 +250,127 @@ class RobotHead:
         # 2. Pass the angles to our new Kinematics function
         return self.move_head(yaw=yaw, pitch=pitch, roll=roll, time_ms=time_ms)
     
-    def move_head(self, yaw: float, pitch: float, roll: float = 0.0, time_ms: int = 1000):
+    def move_head(self, yaw: float, pitch: float, roll: float = 0.0, time_ms: int = 1000,
+                  ear_left: Optional[float] = None, ear_right: Optional[float] = None):
         """
-        Moves the Head in all 3 DOF.
+        Moves the Head in all 3 DOF, optionally taking the ears along.
+
+        Ear angles given here travel in the same packet as the head pose, so the
+        whole expression lands on one bus write instead of two.
         """
         # 4. Send the raw angles to the Raspberry Pi
-        return self._go_to(yaw, pitch, roll, time_ms=time_ms)
-    
-    def move_head_ruckig(self, yaw: float, pitch: float, roll: float, 
-                         v_max: float = 100, a_max: float = 400, j_max: float = 400, duration=None, wait: bool = True):
+        return self._go_to(yaw, pitch, roll, time_ms=time_ms,
+                           ear_left=ear_left, ear_right=ear_right)
+
+    def move_ears(self, ear_left: Optional[float] = None, ear_right: Optional[float] = None,
+                  time_ms: int = 1000):
+        """Moves the ears over a timed profile, leaving the head alone.
+
+        Angles are degrees from neutral, and mirrored: the same positive value on
+        both sides moves them the same physical way. A side left as None is not
+        commanded at all, so one ear can move while the other holds its pose.
+
+        This is the non-Ruckig path -- the servo's own time-based profile, the
+        same one move_head uses. Use move_ears_ruckig for a trajectory that can
+        be retargeted mid-flick.
+        """
+        if ear_left is None and ear_right is None:
+            raise ValueError("move_ears needs at least one of ear_left, ear_right")
+
+        payload: dict[str, Any] = {
+            "command": "move_ears",
+            "total_time_ms": time_ms,
+            "accel_time_ms": int(time_ms / 3),
+        }
+        if ear_left is not None:
+            payload["ear_left"] = ear_left
+        if ear_right is not None:
+            payload["ear_right"] = ear_right
+        return self._send_command(payload)
+
+    def center_ears(self, time_ms: int = 1000):
+        """Returns both ears to neutral, the head untouched."""
+        return self._send_command({
+            "command": "center_ears",
+            "total_time_ms": time_ms
+        })
+
+    def move_ears_ruckig(self, ear_left: float, ear_right: float,
+                         v_max: float = 200, a_max: float = 1000, j_max: float = 4000,
+                         duration=None, wait: bool = True,
+                         wait_timeout: Optional[float] = None) -> dict:
+        """Moves the ears through the Ruckig OTG, independently of the head.
+
+        The Pi runs a second trajectory generator for the ears, so this can be
+        called while the head is mid-move -- and retargeted mid-flick -- without
+        either trajectory disturbing the other. The defaults are livelier than
+        the head's: an ear carries almost no inertia.
+
+        Raises the same way move_head_ruckig does: RobotError on a refusal,
+        CommandTimeout if the robot never answers, and with wait=True once the
+        ears have reported themselves moving for wait_timeout seconds.
+        """
+        for name, limit in (("v_max", v_max), ("a_max", a_max), ("j_max", j_max)):
+            if limit <= 0:
+                raise ValueError(f"{name} must be greater than 0, got {limit}")
+
+        payload = {
+            "command": "move_ears_ruckig",
+            "ear_left": ear_left,
+            "ear_right": ear_right,
+            "v_max": v_max,
+            "a_max": a_max,
+            "j_max": j_max
+        }
+
+        if duration is not None:
+            if duration <= 0.0:
+                raise ValueError(f"duration must be greater than 0, got {duration}")
+            payload["duration"] = duration
+
+        reply = self._send_command(payload)
+
+        if not wait:
+            return reply
+
+        budget = (DEFAULT_MOVE_WAIT_S + (duration or 0.0)
+                  if wait_timeout is None else wait_timeout)
+        deadline = time.monotonic() + budget
+
+        time.sleep(0.1)  # let the Pi's 100Hz thread pick the new target up
+        while self.ears_moving():
+            if time.monotonic() >= deadline:
+                raise CommandTimeout(
+                    f"Ears still report moving {budget:.1f}s after 'move_ears_ruckig' "
+                    f"(left={ear_left}, right={ear_right}); they may still be in motion")
+            time.sleep(0.02)
+
+        return reply
+
+
+    def move_head_ruckig(self, yaw: float, pitch: float, roll: float,
+                         v_max: float = 100, a_max: float = 400, j_max: float = 400,
+                         duration=None, wait: bool = True,
+                         wait_timeout: Optional[float] = None) -> dict:
         """
         Moves the 3-DOF differential head using the Ruckig OTG trajectory generator.
         v_max: Max velocity in ticks/sec
         a_max: Max acceleration in ticks/sec^2
         j_max: Max jerk in ticks/sec^3
+
+        Raises RobotError if the robot refuses the target (a lock held by someone
+        else, say) and CommandTimeout if it never answers at all. With wait=True
+        it also raises CommandTimeout once the head has reported itself moving for
+        wait_timeout seconds -- by default DEFAULT_MOVE_WAIT_S on top of duration.
+        Nothing on the Pi stops a trajectory, so the head may still be in motion
+        when that fires; it bounds the wait, it does not undo the move.
         """
-        
+        for name, limit in (("v_max", v_max), ("a_max", a_max), ("j_max", j_max)):
+            if limit <= 0:
+                # Ruckig with a zero limit never reaches its target, which
+                # downstream is a head that reports itself moving forever.
+                raise ValueError(f"{name} must be greater than 0, got {limit}")
+
         payload = {
             "command": "go_to_ruckig",
             "yaw": yaw,
@@ -258,18 +381,33 @@ class RobotHead:
             "j_max": j_max
         }
 
-        if duration is not None and duration > 0.0:
+        if duration is not None:
+            if duration <= 0.0:
+                raise ValueError(f"duration must be greater than 0, got {duration}")
             payload["duration"] = duration
 
-        self._send_command(payload)
+        reply = self._send_command(payload)
 
-        if wait:
-            # 1. Give the Pi's 50Hz thread a tiny fraction of a second to register
-            # the new command and change its status to 'Working'
-            time.sleep(0.1)
-            # 2. Poll the Pi at ~50Hz until it reports the movement is done
-            while self.is_moving():
-                time.sleep(0.02)
+        if not wait:
+            return reply
+
+        budget = (DEFAULT_MOVE_WAIT_S + (duration or 0.0)
+                  if wait_timeout is None else wait_timeout)
+        deadline = time.monotonic() + budget
+
+        # 1. Give the Pi's 100Hz thread a tiny fraction of a second to register
+        # the new command and change its status to 'Working'
+        time.sleep(0.1)
+        # 2. Poll the Pi at ~50Hz until it reports the movement is done. A refusal
+        # or an unreachable robot raises out of is_moving() rather than spinning.
+        while self.is_moving():
+            if time.monotonic() >= deadline:
+                raise CommandTimeout(
+                    f"Head still reports moving {budget:.1f}s after 'go_to_ruckig' "
+                    f"(yaw={yaw}, pitch={pitch}, roll={roll}); it may still be in motion")
+            time.sleep(0.02)
+
+        return reply
 
     def get_telemetry(self) -> Optional[dict[str, Any]]:
         """
@@ -582,13 +720,30 @@ class RobotHead:
                 "Robot is not accepting audio -- is the daemon running and start_audio() called?")
 
     def is_moving(self) -> bool:
-        """Asks the Pi if the Ruckig trajectory is currently in progress."""
+        """Asks the Pi if the head's Ruckig trajectory is currently in progress.
+
+        The head only: the ears run their own trajectory and answer to
+        ears_moving(), so a twitching ear never holds up a head move's wait.
+        """
         # quiet: the wait loop in move_head_ruckig polls this at ~50Hz.
         reply = self._send_command({"command": "is_moving"}, quiet=True)
         return bool(reply.get("message", False))
 
+    def ears_moving(self) -> bool:
+        """Asks the Pi if the ears' Ruckig trajectory is currently in progress."""
+        # quiet: the wait loop in move_ears_ruckig polls this at ~50Hz.
+        reply = self._send_command({"command": "ears_moving"}, quiet=True)
+        return bool(reply.get("message", False))
+
     def disconnect(self):
         """Closes the network connection cleanly."""
+
+        try: 
+            self._go_to(0, -15, 0, time_ms=1500,
+                                       ear_left=0, ear_right=0)
+        except CleoError as e:
+            print(f"Could not center the head and ears ({e}); continuing.")
+            
         try:
             if self._video_started:
                 # Nothing on the Pi turns the camera off on its own -- the lease

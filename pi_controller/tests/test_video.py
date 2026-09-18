@@ -8,7 +8,7 @@ import time
 from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from network.video import VideoStreamer, _MjpegBuffer, find_rpicam
+from network.video import MOUNT_ROTATION, VideoStreamer, _MjpegBuffer, find_rpicam
 
 
 def wait_until(predicate, timeout=3.0):
@@ -262,6 +262,75 @@ class TestRpicamSource(RpicamTestBase):
         self.assertTrue(wait_until(lambda: not streamer.is_streaming),
                         "streamer still claims to be streaming after the camera exited")
         self.assertTrue(streamer.start(), "a dead stream could not be restarted")
+
+
+class TestMountRotation(unittest.TestCase):
+    """The head's camera is mounted with its ribbon connector facing up.
+
+    That is 180 degrees from the way the sensor reads out, so the correction
+    belongs here rather than in every client that ever looks at a frame.
+    """
+
+    def source(self, backend, rotation=None, env=None):
+        with patch.dict(os.environ, env or {}, clear=False):
+            streamer = VideoStreamer(MagicMock(), port=5557,
+                                     backend=backend, rotation=rotation)
+        with patch("network.video.find_rpicam", return_value="/usr/bin/rpicam-vid"):
+            return streamer._make_source()
+
+    def test_the_head_camera_is_turned_by_default(self):
+        self.assertEqual(self.source("rpicam").rotation, MOUNT_ROTATION)
+
+    def test_rpicam_asks_the_isp_to_do_it(self):
+        """Not this side: rotating here would mean decode, rotate, re-encode,
+        which is the work reading finished JPEGs off a pipe exists to avoid."""
+        argv = self.source("rpicam")._argv()
+        self.assertIn("--rotation", argv)
+        self.assertEqual(argv[argv.index("--rotation") + 1], str(MOUNT_ROTATION))
+
+    def test_a_development_webcam_is_left_alone(self):
+        """The Mac's camera is the right way up; correcting it would be a bug."""
+        self.assertEqual(self.source("cv2").rotation, 0)
+
+    def test_the_environment_can_correct_a_usb_camera_in_the_head(self):
+        self.assertEqual(
+            self.source("cv2", env={"CLEO_CAMERA_ROTATION": "180"}).rotation, 180)
+
+    def test_a_head_camera_mounted_the_other_way_can_be_told_so(self):
+        """Remounting the module must not mean editing the source."""
+        source = self.source("rpicam", env={"CLEO_CAMERA_ROTATION": "0"})
+        self.assertEqual(source.rotation, 0)
+        self.assertNotIn("--rotation", source._argv(),
+                         "a no-op rotation is passed to binaries that may not accept it")
+
+    def test_an_unsupported_rotation_is_refused_at_construction(self):
+        """90 is not a thing rpicam-vid does, so nothing here pretends it is --
+        better than a client silently getting it on one source and not the other."""
+        for spec in ("90", "270", "upside-down"):
+            with self.subTest(rotation=spec):
+                with self.assertRaises(RuntimeError):
+                    with patch.dict(os.environ, {"CLEO_CAMERA_ROTATION": spec}):
+                        VideoStreamer(MagicMock(), port=5557)
+
+
+class TestCv2Rotation(VideoStreamerTestBase):
+    """The rotation the cv2 source has to perform itself."""
+
+    def test_frames_are_turned_before_they_are_encoded(self):
+        streamer = VideoStreamer(MagicMock(), port=5557, backend="cv2", rotation=180)
+        self.addCleanup(streamer.stop)
+        streamer.start()
+
+        self.assertTrue(wait_until(lambda: self.cv2.rotate.called),
+                        "frames were published without being rotated")
+        self.assertEqual(self.cv2.rotate.call_args[0][1], self.cv2.ROTATE_180)
+        # imencode must see the rotated frame, not the one off the camera.
+        self.assertIs(self.cv2.imencode.call_args[0][1], self.cv2.rotate.return_value)
+
+    def test_an_unrotated_source_does_no_work(self):
+        self.streamer.start()
+        self.assertTrue(wait_until(lambda: self.cv2.imencode.called))
+        self.cv2.rotate.assert_not_called()
 
 
 class TestBackendSelection(unittest.TestCase):

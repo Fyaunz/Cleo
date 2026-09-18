@@ -11,7 +11,7 @@ class ReplyCache:
     from the cache instead of being executed a second time.
 
     The SDK keeps one msg_id across all retries of the same command, so a hit
-    here means the original reply was lost on the way back to the client, not
+    means the original reply was lost on the way back to the client, not
     that the client wants the movement repeated.
     """
 

@@ -41,7 +41,7 @@ def main():
         # Look around using Ruckig with a LOW jerk (Smooth, organic/biological movement)
         print("-> Low Jerk")
         head.move_head_ruckig(
-            yaw=-45, pitch=0, roll=20, 
+            yaw=-45, pitch=0, roll=15, 
             v_max=100,  # Medium top speed
             a_max=400,  # Gradual acceleration
             j_max=400   # LOW Jerk (Very slow, easing start/stop)

@@ -1,8 +1,8 @@
 # Cleo — A Human-Robot-Interaction Demonstrator
 
 Cleo is a 3-DOF robotic head — yaw plus a differential pitch/roll linkage — driven by Dynamixel
-XL330 servos. A daemon on a Raspberry Pi owns the hardware; a client SDK on another machine commands
-it over ZMQ and receives telemetry, video and audio in return.
+XL330 servos, plus two ears with one servo each. A daemon on a Raspberry Pi owns the hardware; a
+client SDK on another machine commands it over ZMQ and receives telemetry, video and audio in return.
 
 - **`cleosdk`** — the client: a `RobotHead` object, plus demos for movement, tracking, video,
   animation playback and speech.
@@ -19,7 +19,7 @@ it over ZMQ and receives telemetry, video and audio in return.
 | `cleosdk/` | The client distribution — `cleo.py` and `demos/` |
 | `pi_controller/` | The daemon: `main.py`, `hal/` (servos, solver, Ruckig, playback), `network/` (ZMQ sockets and routing) |
 | `pi_controller/tests/` | Unit tests, hardware and network mocked |
-| `e2e/` | End-to-end tests: real SDK against real daemon over loopback |
+| `e2e/` | End-to-end tests: real SDK against the daemon's real network stack over loopback |
 | `deploy/` | systemd unit, udev rule and `install.sh` for running on the Pi at boot |
 | `tools/` | Blender animation export, Ruckig plotting |
 
@@ -68,10 +68,12 @@ Both exceptions derive from `CleoError`, so catch that to handle either at once.
 not proof the command worked — failures come back as an error status and are raised, never silently
 swallowed.
 
-The demos connect to `localhost` by default; pass `RobotHead(ip="<PI_IP>")` to target a remote Pi.
+The demos connect to `localhost`; to target a remote Pi, edit the `RobotHead(ip=...)` line in the
+demo, or pass `--ip <PI_IP>` to `demo_audio`, the only one that takes it on the command line.
 
 ```bash
 python -m cleosdk.demos.demo_move       # movement profiles
+python -m cleosdk.demos.demo_ears       # ear movement
 python -m cleosdk.demos.demo_track      # camera tracking
 python -m cleosdk.demos.demo_video      # video stream
 python -m cleosdk.demos.demo_animation  # baked Blender animation
@@ -88,7 +90,8 @@ CLEO_SERIAL=/dev/ttyUSB0 python pi_controller/main.py
 ```
 
 `servo_ids` is hardcoded in [pi_controller/main.py](pi_controller/main.py) and must match your
-hardware.
+hardware. Its order matters: `[m1, m2, m3, ear_left, ear_right]`, the differential pair, then yaw,
+then the ears. A list of three is still valid; the ear commands then refuse with an error.
 
 ### ZMQ endpoints
 
@@ -118,12 +121,17 @@ The daemon reaches the camera two ways and picks one when `start_video()` arrive
 `cv2`. `CLEO_CAMERA=rpicam|cv2` pins it — useful on a Pi with a USB camera, where the CSI tools are
 installed but not what you want. `CLEO_RPICAM_BIN` overrides where the binary is found.
 
+The Camera Module sits in the head with its ribbon connector facing up, so the `rpicam` source turns
+every frame **180°** and clients receive a picture that is already the right way up. That correction
+is a property of the mount, so it does not apply to `cv2`, whose usual camera is a development
+laptop's webcam. `CLEO_CAMERA_ROTATION=0|180` overrides either — `180` for a USB camera in the head
+mount, `0` if the module is ever remounted the other way up. On the Pi the rotation costs nothing:
+the ISP applies it before the frame is encoded.
+
 The subprocess exists because the Camera Module is owned by libcamera, and picamera2 needs the
 libcamera Python bindings — distro packages built against the distro's CPython and glibc, not
 importable from the Nix-built interpreter devenv provides, and not carried by the PyPI package
-either. A pipe has no ABI, so one environment covers the Pi and the dev machine. It is also cheaper:
-`rpicam-vid` emits JPEG already, so the Pi path publishes frames verbatim and never runs
-`cv2.imencode`.
+either. A pipe has no ABI, so one environment covers the Pi and the dev machine.
 
 ### Audio
 
@@ -206,7 +214,7 @@ journalctl -u cleo -f         # follow the log
 sudo systemctl stop cleo      # torque off, port closed
 ```
 
-Three details in the unit matter more than they look:
+Three details in the unit and the udev rule matter more than they look:
 
 - **`Restart=always` with `RestartSec=5`.** `ServoController` raises if the port will not open, so a
   missing or slow-to-enumerate adapter would otherwise leave the Pi with no daemon after a reboot.
@@ -226,7 +234,7 @@ To run the service as a different user, or from a different checkout, re-run `in
 
 ## Tests
 
-Both suites use the standard library `unittest`, so no extra packages are needed. Run them from the
+All three suites use the standard library `unittest`, so no extra packages are needed. Run them from the
 project root inside the `devenv` shell.
 
 **Unit tests** — fast, with the hardware and the network mocked out:
@@ -255,5 +263,6 @@ The audio path has its own end-to-end suite, with only PortAudio faked. It cover
 python e2e/test_audio.py
 ```
 
-Both e2e suites start their own daemon on loopback ports counting up from 5700 (audio from 5800), so
-they neither need nor disturb a daemon already running on the default ports.
+Both e2e suites build their own copy of the daemon's network side on loopback ports counting up from
+5700 (audio from 5800), so they neither need nor disturb a daemon already running on the default
+ports.

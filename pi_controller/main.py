@@ -15,10 +15,7 @@ from network.video import VideoStreamer
 from network.audio import AudioStreamer
 from network.router import route_command
 
-# The USB serial adapter is named differently on every machine: /dev/cu.usbserial-*
-# on macOS, /dev/ttyUSB* on the Pi. deploy/99-cleo-servos.rules pins a stable
-# /dev/cleo-servos symlink there and the systemd unit exports CLEO_SERIAL, so the
-# same checkout runs unmodified on both.
+# The USB serial adapter is named differently on every machine: /dev/cu.usbserial-* on macOS, /dev/ttyUSB* on the Pi
 DEFAULT_SERIAL_DEVICE = '/dev/cu.usbserial-FTAAMM58'
 
 def _audio_device():
@@ -29,12 +26,8 @@ def _audio_device():
     return int(spec) if spec.lstrip('-').isdigit() else spec
 
 def _install_signal_handlers(stop_event):
-    """Turn SIGTERM and SIGINT into a request to leave the main loop.
-
-    systemd stops the daemon with SIGTERM, which Python's default handler acts on
-    by terminating the process outright -- no unwinding, so the finally block that
-    disables servo torque and closes the serial port never runs, and the head is
-    left holding its last pose under load after every reboot.
+    """
+    Turn SIGTERM and SIGINT into a request to leave the main loop.
     """
     def _request_stop(signum, _frame):
         print(f"\nReceived {signal.Signals(signum).name}, shutting down...")
@@ -50,7 +43,8 @@ def main():
     _install_signal_handlers(stop_event)
 
     device_name = os.environ.get('CLEO_SERIAL', DEFAULT_SERIAL_DEVICE)
-    servo_controller = ServoController(device_name=device_name, servo_ids=[1, 2, 3, 4, 5])
+    # Order matters: [m1, m2, m3, ear_left, ear_right]
+    servo_controller = ServoController(device_name=device_name, servo_ids=[2, 3, 1, 4, 5])
 
     session_manager = SessionManager(timeout_sec=30.0)
     reply_cache = ReplyCache()
@@ -61,15 +55,10 @@ def main():
     kinematic_controller = KinematicController(servo_controller=servo_controller, hz=100)
     kinematic_controller.start()
 
-    playback = PlaybackEngine(servo_controller=servo_controller)
+    playback = PlaybackEngine(servo_controller=servo_controller,
+                              controller=kinematic_controller)
 
-    # Bound but idle: the camera only spins up when a client sends start_video.
     video_pub = VideoStreamer(context, port=5557, camera_index=0)
-
-    # Likewise the ReSpeaker: bound at boot, opened on start_audio. device=None
-    # picks the ReSpeaker if it is plugged in and the system default otherwise,
-    # so the same daemon runs on the Pi and on a laptop -- set CLEO_AUDIO_DEVICE
-    # to a name fragment or an index when a machine has several.
     audio_pub = AudioStreamer(context, mic_port=5558, speaker_port=5559,
                               device=_audio_device(),
                               access_check=session_manager.is_allowed)
@@ -80,7 +69,6 @@ def main():
 
     try:
         while not stop_event.is_set():
-            # --- A. Handle Incoming Network Commands ---
             command_msg = cmd_listener.get_command()
             if command_msg:
                 route_command(command_msg=command_msg,
@@ -93,7 +81,6 @@ def main():
                               reply_cache=reply_cache,
                               audio_streamer=audio_pub)
 
-            # --- B. Handle Outgoing Telemetry ---
             current_time = time.time()
             if current_time - last_telemetry_time >= TELEMETRY_RATE:
                 current_state = kinematic_controller.get_telemetry()
