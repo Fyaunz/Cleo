@@ -18,6 +18,7 @@
     pkgs.xorg.libSM
     pkgs.xorg.libICE
     pkgs.xorg.libxcb         # opencv's GUI backend, linked even when unused
+    pkgs.libusb1             # pyusb's backend -- ReSpeaker direction of arrival
   ]);
 
   # 2. System Packages (C-Libraries and Tools)
