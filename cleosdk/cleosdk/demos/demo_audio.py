@@ -141,9 +141,7 @@ def main():
             if not (follow and chunk.direction and chunk.direction.speech):
                 continue
 
-            # Only chase an angle that is both new and current: a couple of
-            # degrees of jitter is not worth a servo command, and the array
-            # reports a direction faster than a head can turn to it.
+            # Only chase an angle that is both new and current
             target = head_yaw(chunk.direction.angle, offset, limit)
             now = time.monotonic()
             if now - last_move < 0.5 or (last_yaw is not None and abs(target - last_yaw) < 8):
@@ -155,8 +153,6 @@ def main():
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:
-        # disconnect() closes the device and releases the lock; without it the
-        # microphone stays open until the daemon restarts.
         head.disconnect()
 
 

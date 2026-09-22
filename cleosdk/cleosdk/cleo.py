@@ -16,17 +16,11 @@ class CleoError(RuntimeError):
 
 class CommandTimeout(CleoError):
     """Raised when the robot never acknowledged a command, after every retry.
-
-    Also raised when it acknowledged but never reported the work finished, as a
-    trajectory that stops reaching its target does.
     """
 
 
 class RobotError(CleoError):
     """Raised when the robot got the command but refused it or failed to run it.
-
-    The robot reports refusals in the reply body, so a reply arriving is not the
-    same as a command having worked.
     """
 
 
@@ -38,14 +32,6 @@ DEFAULT_MOVE_WAIT_S = 60.0
 
 class Direction(NamedTuple):
     """Where the microphone array last heard a voice.
-
-    `angle` is degrees clockwise in the array's own frame, not the head's -- 0
-    is whichever way the board is physically pointing, so a head that turns
-    towards a speaker needs an offset measured once for how it is mounted.
-
-    `speech` is the part that is easy to skip and should not be: the DSP latches
-    the last direction it heard a voice from and holds it through every silence,
-    so an angle with speech=False is a memory, not an observation.
     """
 
     angle: int
@@ -54,13 +40,6 @@ class Direction(NamedTuple):
 
 class AudioChunk(NamedTuple):
     """One block of microphone audio, carrying the format it was captured in.
-
-    The Pi describes every block it sends rather than assuming both ends agreed
-    on a rate beforehand, so `pcm` can go straight into a recogniser without the
-    caller hardcoding what the robot's microphone happens to be doing.
-
-    `direction` rides along when the head has an array that reports one, so
-    "what was said" and "where from" arrive together, already lined up in time.
     """
 
     pcm: bytes
@@ -265,14 +244,6 @@ class RobotHead:
     def move_ears(self, ear_left: Optional[float] = None, ear_right: Optional[float] = None,
                   time_ms: int = 1000):
         """Moves the ears over a timed profile, leaving the head alone.
-
-        Angles are degrees from neutral, and mirrored: the same positive value on
-        both sides moves them the same physical way. A side left as None is not
-        commanded at all, so one ear can move while the other holds its pose.
-
-        This is the non-Ruckig path -- the servo's own time-based profile, the
-        same one move_head uses. Use move_ears_ruckig for a trajectory that can
-        be retargeted mid-flick.
         """
         if ear_left is None and ear_right is None:
             raise ValueError("move_ears needs at least one of ear_left, ear_right")
@@ -300,15 +271,6 @@ class RobotHead:
                          duration=None, wait: bool = True,
                          wait_timeout: Optional[float] = None) -> dict:
         """Moves the ears through the Ruckig OTG, independently of the head.
-
-        The Pi runs a second trajectory generator for the ears, so this can be
-        called while the head is mid-move -- and retargeted mid-flick -- without
-        either trajectory disturbing the other. The defaults are livelier than
-        the head's: an ear carries almost no inertia.
-
-        Raises the same way move_head_ruckig does: RobotError on a refusal,
-        CommandTimeout if the robot never answers, and with wait=True once the
-        ears have reported themselves moving for wait_timeout seconds.
         """
         for name, limit in (("v_max", v_max), ("a_max", a_max), ("j_max", j_max)):
             if limit <= 0:
@@ -354,16 +316,9 @@ class RobotHead:
                          wait_timeout: Optional[float] = None) -> dict:
         """
         Moves the 3-DOF differential head using the Ruckig OTG trajectory generator.
-        v_max: Max velocity in ticks/sec
-        a_max: Max acceleration in ticks/sec^2
-        j_max: Max jerk in ticks/sec^3
-
-        Raises RobotError if the robot refuses the target (a lock held by someone
-        else, say) and CommandTimeout if it never answers at all. With wait=True
-        it also raises CommandTimeout once the head has reported itself moving for
-        wait_timeout seconds -- by default DEFAULT_MOVE_WAIT_S on top of duration.
-        Nothing on the Pi stops a trajectory, so the head may still be in motion
-        when that fires; it bounds the wait, it does not undo the move.
+        `v_max`: Max velocity in ticks/sec \
+        `a_max`: Max acceleration in ticks/sec^2 \
+        `j_max`: Max jerk in ticks/sec^3
         """
         for name, limit in (("v_max", v_max), ("a_max", a_max), ("j_max", j_max)):
             if limit <= 0:
