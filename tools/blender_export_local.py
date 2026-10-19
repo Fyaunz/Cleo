@@ -51,4 +51,4 @@ def bake_animation_100hz(filepath):
     print(f"Successfully baked {len(stream_data)} frames to {filepath}")
 
 # Update to your local project path
-bake_animation_100hz("/Users/your_username/cleodev/demo/baked_animation.json")
+bake_animation_100hz("/Users/fabam/Documents/prog/BA_Arbeit/Cleo/cleosdk/cleosdk/demosbaked_animation.json")

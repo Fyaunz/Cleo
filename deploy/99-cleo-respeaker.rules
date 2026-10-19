@@ -1,0 +1,9 @@
+# USB access to the ReSpeaker for direction of arrival.
+#
+# DoaReader talks to the board over vendor control transfers on the raw USB
+# device, not through ALSA. The audio group grants the sound card only, so
+# without this rule pyusb gets "Access denied" and every direction is None.
+#
+# The daemon's user is expected in the audio group already (the sound card
+# needs it too); check with: groups
+SUBSYSTEM=="usb", ATTR{idVendor}=="2886", GROUP="audio", MODE="0660"

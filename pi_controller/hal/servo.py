@@ -7,7 +7,7 @@ from .solver import KinematicSolver, SIDES
 class ServoController:
     EAR_CENTER_DEG = 180.0
     EAR_DIRECTION = (1.0, -1.0)  # (left, right)
-    EAR_RANGE_DEG = 90.0         # soft travel limit either side of centre
+    EAR_RANGE_DEG = 180.0         # soft travel limit either side of centre
 
     def __init__(self, device_name='/dev/cu.usbserial-FTAAMM58', baudrate=2000000, servo_ids=[1, 2, 3, 4, 5]):
         self.servo_ids = servo_ids

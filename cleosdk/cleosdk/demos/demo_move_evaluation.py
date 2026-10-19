@@ -6,7 +6,7 @@ from cleosdk import RobotHead
 
 def main():
     # Connect to the Pi (Change "localhost" to your Pi's IP address if running on separate machines)
-    head = RobotHead(ip="localhost")
+    head = RobotHead(ip="cleo.local")
 
     try:
         print("\n--- Initialization ---")
@@ -32,7 +32,7 @@ def main():
 
         print("-> Ruckig")
         head.move_head_ruckig(
-            yaw=0, pitch=80, roll=0, 
+            yaw=0, pitch=20, roll=0, 
             v_max=100, 
             a_max=400, 
             j_max=400,
@@ -50,7 +50,7 @@ def main():
 
         print("\n--- Roll ---")
         head.move_head_ruckig(
-            yaw=0, pitch=0, roll=-50, 
+            yaw=0, pitch=0, roll=-20, 
             v_max=100, 
             a_max=400, 
             j_max=400,
@@ -59,7 +59,7 @@ def main():
 
         print("-> Ruckig")
         head.move_head_ruckig(
-            yaw=0, pitch=0, roll=50, 
+            yaw=0, pitch=0, roll=20, 
             v_max=100, 
             a_max=400, 
             j_max=400,

@@ -84,7 +84,7 @@ def main():
     # localhost like every other demo. Not ROBOT_IP: devenv sets that to the
     # Pi's address, so honouring it would send this demo across the network
     # while its siblings talk to the daemon on this machine.
-    ip, wav_path, words = "localhost", None, []
+    ip, wav_path, words = "cleo.local", None, []
     follow, offset, limit = False, 0.0, 60.0
     args = iter(sys.argv[1:])
     for arg in args:
@@ -101,7 +101,7 @@ def main():
         else:
             words.append(arg)
 
-    text = " ".join(words) or "Hallo, ich bin Cleo. Ich hoere zu."
+    text = " ".join(words) or "Hallo, ich bin Cleo. Ich hoere zu. Das hier ist eine Demo fuer die Audio-Funktionen der CleoSDK."
 
     head = RobotHead(ip=ip)
 

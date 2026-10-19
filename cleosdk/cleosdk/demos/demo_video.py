@@ -3,7 +3,7 @@ import cv2
 from cleosdk import RobotHead
 
 def main():
-    head = RobotHead(ip="localhost")
+    head = RobotHead(ip="cleo.local")
 
     # The daemon keeps the camera off until a client asks for it.
     head.start_video()
@@ -20,8 +20,8 @@ def main():
                 
                 # Overlay Telemetry Text
                 if telemetry:
-                    pan = telemetry['servos'].get('joint_1', 'N/A')
-                    cv2.putText(frame, f"Pan (Yaw): {pan} ticks", (20, 40), 
+                    yaw = telemetry.get('yaw', float('nan'))
+                    cv2.putText(frame, f"Yaw: {yaw:.1f} deg", (20, 40),
                                 cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
 
                 # Show the video window

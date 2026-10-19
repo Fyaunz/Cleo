@@ -92,6 +92,14 @@ else
     echo "skipped:     udev rule (set CLEO_SERIAL in $UNIT_DEST by hand)"
 fi
 
+# No placeholders: the ReSpeaker is matched by vendor alone
+if [[ $INSTALL_UDEV -eq 1 ]]; then
+    cp "$REPO_ROOT/deploy/99-cleo-respeaker.rules" /etc/udev/rules.d/
+    udevadm control --reload
+    udevadm trigger --subsystem-match=usb
+    echo "installed:   /etc/udev/rules.d/99-cleo-respeaker.rules"
+fi
+
 # --- systemd unit -----------------------------------------------------------
 sed -e "s|@CLEO_USER@|$CLEO_USER|" \
     -e "s|@CLEO_ROOT@|$REPO_ROOT|" \
